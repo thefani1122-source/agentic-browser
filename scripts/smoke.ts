@@ -1,0 +1,18 @@
+import { mkdtempSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { BrowserService } from '../src/service/service.js';
+import { DEFAULT_SERVER_CONFIG } from '../src/session/manager.js';
+import { startTestApp, TEST_USER } from '../testapp/server.js';
+const app = await startTestApp();
+const svc = new BrowserService({ ...DEFAULT_SERVER_CONFIG, data_dir: mkdtempSync(join(tmpdir(), 'abr-smoke-')) });
+const show = (label: string, o: any) => console.log(`\n== ${label}\n` + JSON.stringify(o.data, null, 1).slice(0, 1800));
+const c = await svc.call('browser_session_create', { allowed_origins: [app.url, app.otherUrl], start_url: app.url + '/login', permission_level: 'test_mutation', acceptance_criteria: ['Valid login reaches dashboard'] });
+const sid = (c.data as any).session_id; show('create', { data: { status: (c.data as any).status, sid, warnings: (c.data as any).warnings, caps: (c.data as any).capabilities.supported.length } });
+show('observe summary', await svc.call('browser_observe', { session_id: sid, mode: 'summary' }));
+show('fill email', await svc.call('browser_act', { session_id: sid, action: 'fill', target: { label: 'Email' }, value: TEST_USER.email }));
+await svc.call('browser_act', { session_id: sid, action: 'fill', target: { label: 'Password' }, value: TEST_USER.password });
+show('click sign in', await svc.call('browser_act', { session_id: sid, action: 'click', target: { role: 'button', name: 'Sign in' }, expect: [{ type: 'url', contains: '/app' }, { type: 'text', text: 'Signed in as' }] }));
+show('assert', await svc.call('browser_assert', { session_id: sid, criterion_id: 'c1', checks: [{ type: 'text', text: TEST_USER.email }, { type: 'request', url_contains: '/api/login', status: 200 }] }));
+show('report', await svc.call('browser_report', { session_id: sid, format: 'markdown' }));
+await svc.shutdown(); await app.close();

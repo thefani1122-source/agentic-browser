@@ -1,0 +1,34 @@
+# Dependencies and build output (reproducible with `npm ci` and `npm run build`)
+node_modules/
+dist/
+*.tsbuildinfo
+
+# Runtime data: sessions, artifacts, timelines, downloads and the generated
+# agent/operator tokens (tokens.json) all live under the data dir
+.abr-data/
+**/tokens.json
+
+# Secrets and local configuration
+.env
+.env.*
+*.pem
+*.key
+*.p12
+
+# Browser profiles, traces and test output
+user-data-dir/
+*.profile/
+playwright-report/
+test-results/
+traces/
+*.trace.zip
+coverage/
+
+# Logs and OS/editor noise
+*.log
+npm-debug.log*
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+*.swp

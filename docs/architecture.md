@@ -1,0 +1,75 @@
+# Architecture
+
+ABR is a model-agnostic browser runtime: a real Chromium driven through Playwright, with an observation
+pipeline ("eyes"), an action engine ("hands"), CDP diagnostics behind an allow-listed adapter, a policy
+layer, and an evidence system. There is no LLM inside it; agents connect over MCP, REST, the TypeScript SDK
+or the CLI. Everything runs in one Node process (see ADR 0001 for why).
+
+```
+ agent (any LLM)                     human operator
+   │ MCP stdio / REST / SDK / CLI        │ operator console (browser) / REST with operator token
+   ▼                                     ▼
+ interfaces/  mcp.ts  http.ts (REST+SSE, two tokens)  cli.ts  sdk/client.ts
+   │
+ service/service.ts  ── tool registry: 26 tools, zod-validated, errors → structured statuses
+   │
+ session/manager.ts  ── session limits, permission ceiling, test-origin rules, retention sweep
+ session/session.ts  ── one ephemeral browser + context per session, tabs, network/console records,
+   │                    exclusive() action lock, crash/recover, close/cancel
+   ├─ observation/   inpage.ts (in-page JS library, refs registry) · observe.ts (modes)
+   ├─ actions/       target.ts (resolution, ambiguity, stale refs, coordinates) · engine.ts (pipeline)
+   ├─ policy/        origin.ts · risk.ts · policy.ts · approvals.ts · redact.ts
+   ├─ cdp/adapter.ts allow-listed CDP: logs, lifecycle, metrics, throttling, emulation, redirect guard
+   ├─ evidence/      artifacts.ts (immutable, hashed, optional AES-GCM) · timeline.ts (JSONL, seq)
+   │                 assert.ts (checks → evidence) · report.ts (verdicts, assurance levels)
+   ├─ integrations/  command connector (allow-listed test commands); others report "not connected"
+   └─ provider/      Playwright provider (Chromium; Firefox/WebKit probed and reported)
+```
+
+## Request lifecycle of one action (`browser_act`)
+
+1. **Lock and readiness.** `session.exclusive()` serialises state-changing calls so every network request,
+   console message, dialog, popup and download is attributed to exactly one `action_id`. It first awaits
+   tab setup (listeners + CDP guard) and any in-flight policy correction navigation.
+2. **Usability.** Session must be `active` (paused → `blocked_by_policy`; crashed → `BROWSER_DISCONNECTED`),
+   within its duration and action budget. The current page origin is re-checked.
+3. **Resolve the target.** One strategy per target. Refs are looked up in a per-document registry kept in a
+   non-enumerable window property (the DOM is never mutated). A ref is stale if its node is gone or its
+   role/name fingerprint changed. Several visible matches → `ambiguous_target` with registered candidates;
+   coordinates require a viewport `screenshot_id` whose layout signature still matches.
+4. **Facts and risk.** Element facts (role, name, type, form submit labels, href) feed `classifyRisk`:
+   `interaction`, `mutation` (save/create/sign up…), `external` (pay/buy/send/delete account…). The session
+   level must allow the risk; `external` additionally needs a human approval bound to this exact action.
+5. **Preconditions and execution** through Playwright with actionability checks on. `force` needs a reason.
+6. **Settle** (network quiet, bounded) and **postconditions** (`expect`): the same checks as
+   `browser_assert`. Not met → `failed` / `POSTCONDITION_NOT_MET`, never a generic success.
+7. **Result**: status, resolved target, correlated events, `retry_safe`, warnings, evidence refs.
+
+## Observation modes
+
+`summary` (page state, top elements, short text), `interactive` (paged inventory with refs, geometry,
+obscured-by), `visual` (viewport screenshot + element boxes), `dom` (outline + HTML artifact),
+`diagnostic` (failed requests, console/page errors, lifecycle, vitals), `full`. Large payloads become
+artifacts referenced by id. All page-derived text is labelled untrusted.
+
+## Network policy enforcement (three layers)
+
+1. `context.route('**/*')` checks every non-redirect request (and `routeWebSocket` every WebSocket) against
+   the origin policy, including DNS resolution to private ranges.
+2. A CDP `Fetch` interceptor (Chromium) checks **redirect hops**, which Playwright's route handler never
+   sees (ADR 0001, finding 1).
+3. A post-navigation check on `framenavigated` sends the tab to `about:blank` if a disallowed main-frame
+   URL ever commits (defence in depth; also covers engines without CDP).
+
+## Evidence model
+
+Timeline events carry a monotonic `seq`, optional `tab_id` and `action_id`, and are appended to
+`events.jsonl`. Artifacts (screenshots, DOM, ARIA snapshots, downloads, traces, reports) are written once
+(`wx`, mode 0400), hashed with SHA-256 and re-verified on read. Assertions produce evidence items; a
+criterion can only be PASS with passing evidence. Reports state verdicts per criterion, the assurance
+level reached (`browser_behavior` unless a connector added backend evidence), and what was not verified.
+
+## What is deliberately not here
+
+No model logic, no vector DB, no message broker, no orchestration framework, no persistent or imported
+browser profiles.

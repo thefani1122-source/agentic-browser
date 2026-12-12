@@ -1,0 +1,819 @@
+import { mkdirSync, readFileSync, statSync, unlinkSync } from 'node:fs';
+import { basename, join } from 'node:path';
+import type { BrowserContext, BrowserContextOptions, ConsoleMessage, Dialog, Download, Frame, Page, Request, Route, WebSocketRoute } from 'playwright';
+import { devices } from 'playwright';
+import {
+  AbrError,
+  type AcceptanceCriterion,
+  type ArtifactMeta,
+  type BrowserCapabilities,
+  type EvidenceItem,
+  type SessionState,
+} from '../contracts/types.js';
+import { CdpPageAdapter } from '../cdp/adapter.js';
+import { ArtifactStore } from '../evidence/artifacts.js';
+import { Timeline } from '../evidence/timeline.js';
+import { VITALS_INIT, pageFn } from '../observation/inpage.js';
+import type { ApprovalManager } from '../policy/approvals.js';
+import { SessionPolicy, type SessionPolicyConfig } from '../policy/policy.js';
+import { Redactor, type RedactionOptions } from '../policy/redact.js';
+import type { BrowserHandle, BrowserProvider, EngineName } from '../provider/types.js';
+import { newId, nowIso, shortId, sleep, truncate } from '../util/ids.js';
+import { logger } from '../util/log.js';
+
+export interface RefRecord {
+  frame_id: string;
+  role: string;
+  name: string;
+  tag: string;
+  revision: number;
+}
+
+export interface VisualRecord {
+  artifact_id: string;
+  tab_id: string;
+  url: string;
+  layout_signature: string;
+  scroll_x: number;
+  scroll_y: number;
+  viewport_width: number;
+  viewport_height: number;
+  captured_at: number;
+}
+
+export interface TabState {
+  id: string;
+  page: Page;
+  created_at: string;
+  opener_tab_id?: string;
+  cdp?: CdpPageAdapter;
+  revision: number;
+  refBase: number;
+  refs: Map<string, RefRecord>;
+  frameIds: Map<Frame, string>;
+  frameCounter: number;
+  screenshots: Map<string, VisualRecord>;
+  armedDialog?: { accept: boolean; prompt_text?: string };
+  crashed: boolean;
+  closed: boolean;
+  lastUrl: string;
+  /** Resolves once listeners and the CDP adapter (incl. redirect guard) are attached. */
+  ready?: Promise<void>;
+  /** In-flight correction navigation after a policy violation; awaited before the next action. */
+  correction?: Promise<void>;
+  /** Closed deliberately (agent/tab limit), as opposed to closed because the browser died. */
+  closedByAgent?: boolean;
+}
+
+export interface NetworkRecord {
+  request_id: string;
+  seq: number;
+  tab_id: string;
+  frame_url?: string;
+  method: string;
+  url: string;
+  resource_type: string;
+  is_navigation: boolean;
+  started_at: string;
+  action_id?: string;
+  status?: number;
+  status_text?: string;
+  ok?: boolean;
+  failure?: string;
+  blocked_by_policy?: string;
+  finished: boolean;
+  from_service_worker?: boolean;
+  mime?: string;
+  response_bytes?: number;
+  timing?: { dns_ms?: number; connect_ms?: number; ttfb_ms?: number; total_ms?: number };
+  redirected_from?: string;
+  request_headers?: Record<string, string>;
+  response_headers?: Record<string, string>;
+  request_body?: string;
+  response_body?: string;
+  body_note?: string;
+}
+
+export interface ConsoleRecord {
+  seq: number;
+  ts: string;
+  tab_id: string;
+  source: 'console' | 'page_error' | 'browser_log';
+  level: string;
+  text: string;
+  location?: string;
+  stack?: string;
+  action_id?: string;
+}
+
+export interface SessionCreateOptions {
+  task_id?: string;
+  engine: EngineName;
+  headless: boolean;
+  policy: SessionPolicyConfig;
+  redaction: RedactionOptions;
+  viewport?: { width: number; height: number };
+  device?: string;
+  locale?: string;
+  timezone?: string;
+  color_scheme?: 'light' | 'dark' | 'no-preference';
+  acceptance_criteria?: string[];
+  start_url?: string;
+  label?: string;
+  connect_endpoint?: string;
+}
+
+const MAX_RECORDS = 3000;
+const BODY_CAPTURE_LIMIT = 64 * 1024;
+const TEXTUAL = /json|text|xml|javascript|x-www-form-urlencoded|graphql/i;
+
+export class Session {
+  readonly id = newId('sess');
+  readonly taskId: string;
+  readonly createdAt = nowIso();
+  readonly expiresAt: number;
+  readonly policy: SessionPolicy;
+  readonly redactor: Redactor;
+  readonly timeline: Timeline;
+  readonly artifacts: ArtifactStore;
+  readonly dirs: { root: string; artifacts: string; uploads: string; downloads: string };
+  state: SessionState = 'starting';
+  browser!: BrowserHandle;
+  context!: BrowserContext;
+  capabilities!: BrowserCapabilities;
+  tabs = new Map<string, TabState>();
+  activeTabId = '';
+  network: NetworkRecord[] = [];
+  consoleLog: ConsoleRecord[] = [];
+  evidence: EvidenceItem[] = [];
+  criteria: AcceptanceCriterion[] = [];
+  lifecycle: Array<{ tab_id: string; name: string; frame: string; seq: number }> = [];
+  actionsCount = 0;
+  observationsCount = 0;
+  currentActionId?: string;
+  inflight = 0;
+  traceState = { playwright: false, performance: false };
+  closedReason?: string;
+  label?: string;
+  private byRequest = new WeakMap<Request, NetworkRecord>();
+  private blockedRequests = new WeakMap<Request, string>();
+  /** Redirect hops blocked by the CDP interceptor, by URL (they have no Route object). */
+  private redirectBlocks = new Map<string, string>();
+  private contextOptions!: BrowserContextOptions;
+
+  constructor(
+    readonly opts: SessionCreateOptions,
+    readonly dataDir: string,
+    readonly provider: BrowserProvider,
+    readonly approvals: ApprovalManager,
+  ) {
+    this.taskId = opts.task_id || newId('task');
+    this.label = opts.label;
+    this.policy = new SessionPolicy(opts.policy);
+    this.redactor = new Redactor({ ...opts.redaction });
+    this.expiresAt = Date.now() + opts.policy.max_duration_ms;
+    const root = join(dataDir, 'sessions', this.id);
+    this.dirs = { root, artifacts: join(root, 'artifacts'), uploads: join(root, 'uploads'), downloads: join(root, 'downloads') };
+    for (const d of Object.values(this.dirs)) mkdirSync(d, { recursive: true, mode: 0o700 });
+    this.timeline = new Timeline(this.id, join(root, 'events.jsonl'));
+    this.artifacts = new ArtifactStore(this.dirs.artifacts, this.id, opts.policy.max_artifact_bytes);
+    this.criteria = (opts.acceptance_criteria ?? []).map((text, i) => ({ id: `c${i + 1}`, text, status: 'NOT TESTED', evidence_refs: [] }));
+  }
+
+  // ---------------------------------------------------------------- lifecycle
+
+  async start(allowConnect: boolean): Promise<void> {
+    if (this.opts.connect_endpoint) {
+      if (!allowConnect) throw new AbrError('BLOCKED_BY_POLICY', 'Connecting to an existing browser is disabled on this server (--allow-cdp-connect)');
+      this.browser = await this.provider.connect({ engine: 'chromium', endpoint: this.opts.connect_endpoint });
+    } else {
+      this.browser = await this.provider.launch({ engine: this.opts.engine, headless: this.opts.headless, downloadsPath: this.dirs.downloads });
+    }
+    this.capabilities = await this.provider.listCapabilities(this.browser);
+    if (this.opts.connect_endpoint) this.capabilities.mode.location = 'remote';
+    this.browser.browser.on('disconnected', () => this.onBrowserDisconnected());
+    await this.openContext();
+    this.state = 'active';
+    this.timeline.append('session_created', {
+      task_id: this.taskId,
+      engine: this.browser.engine,
+      browser_version: this.browser.version,
+      level: this.policy.config.level,
+      allowed_origins: this.policy.config.allowed_origins,
+      criteria: this.criteria.map((c) => c.id),
+    });
+    if (this.opts.start_url) {
+      const tab = this.activeTab();
+      const decision = await this.policy.origin.check(this.opts.start_url, 'navigation');
+      if (!decision.allowed) throw new AbrError('BLOCKED_BY_POLICY', `start_url blocked: ${decision.reason}`);
+      await tab.page.goto(this.opts.start_url, { timeout: this.policy.config.navigation_timeout_ms, waitUntil: 'load' }).catch((e: Error) => {
+        this.timeline.append('navigation_error', { url: this.opts.start_url, error: e.message.split('\n')[0] }, { tab_id: tab.id });
+      });
+    }
+  }
+
+  private async openContext(): Promise<void> {
+    const deviceDesc = this.opts.device ? devices[this.opts.device] : undefined;
+    if (this.opts.device && !deviceDesc) throw new AbrError('INVALID_INPUT', `Unknown device "${this.opts.device}". Use a Playwright device name such as "iPhone 13" or "Pixel 7".`);
+    this.contextOptions = {
+      ...(deviceDesc ?? {}),
+      ...(this.opts.viewport && !deviceDesc ? { viewport: this.opts.viewport } : {}),
+      ...(!deviceDesc && !this.opts.viewport ? { viewport: { width: 1280, height: 800 } } : {}),
+      locale: this.opts.locale,
+      timezoneId: this.opts.timezone,
+      colorScheme: this.opts.color_scheme,
+      acceptDownloads: true,
+      // Service workers could bypass request interception (and with it the origin policy).
+      serviceWorkers: 'block',
+      ignoreHTTPSErrors: false,
+      bypassCSP: false,
+    };
+    const ctx = await this.provider.createContext(this.browser, this.contextOptions);
+    this.context = ctx.context;
+    await this.context.addInitScript({ content: VITALS_INIT });
+    await this.context.route('**/*', (route) => this.onRoute(route));
+    await this.context.routeWebSocket(/.*/, (ws) => this.onWebSocket(ws));
+    this.context.on('page', (page) => {
+      void this.registerTab(page);
+    });
+    const page = this.context.pages()[0] ?? (await this.context.newPage());
+    // Always await: the context's 'page' event may have started registration first; this waits
+    // until listeners and the redirect guard are attached before the session is reported ready.
+    await this.registerTab(page);
+  }
+
+  private onBrowserDisconnected(): void {
+    if (this.state === 'active' || this.state === 'paused') {
+      this.state = 'crashed';
+      this.timeline.append('browser_disconnected', { reason: 'browser process exited or connection lost' });
+      logger.warn('browser disconnected', { session_id: this.id });
+    }
+  }
+
+  /** Relaunch after a crash. Evidence and artifacts are kept; page state (DOM, JS memory) is not. */
+  async recover(): Promise<{ reopened: string[]; failed?: Array<{ url: string; error: string }> }> {
+    // After a browser crash every page reports 'close'; only tabs the agent closed on purpose stay closed.
+    const urls = [...this.tabs.values()].filter((t) => (this.state === 'crashed' ? !t.closedByAgent : !t.closed)).map((t) => t.lastUrl).filter((u) => u && u !== 'about:blank' && !u.startsWith('chrome-error:'));
+    const crashedTabs = [...this.tabs.values()].filter((t) => t.crashed);
+    if (this.state !== 'crashed' && crashedTabs.length === 0) {
+      return { reopened: [] };
+    }
+    const reopened: string[] = [];
+    const failed: Array<{ url: string; error: string }> = [];
+    const reopen = async (page: Page, url: string) => {
+      try {
+        await page.goto(url, { timeout: this.policy.config.navigation_timeout_ms });
+        reopened.push(this.redactor.url(url));
+      } catch (e) {
+        failed.push({ url: this.redactor.url(url), error: this.redactor.text((e as Error).message.split('\n')[0]) });
+      }
+    };
+    if (this.state === 'crashed') {
+      await this.provider.closeBrowser(this.browser).catch(() => undefined);
+      this.tabs.clear();
+      this.activeTabId = '';
+      this.browser = await this.provider.launch({ engine: this.opts.engine, headless: this.opts.headless, downloadsPath: this.dirs.downloads });
+      this.browser.browser.on('disconnected', () => this.onBrowserDisconnected());
+      await this.openContext();
+      this.state = 'active';
+      for (const [i, url] of urls.entries()) {
+        const page = i === 0 ? this.activeTab().page : await this.context.newPage();
+        if (i > 0) await this.registerTab(page);
+        await reopen(page, url);
+      }
+      const firstTab = [...this.tabs.values()].find((t) => !t.closed);
+      if (firstTab) this.activeTabId = firstTab.id;
+    } else {
+      for (const t of crashedTabs) {
+        const url = t.lastUrl;
+        await t.page.close().catch(() => undefined);
+        t.closed = true;
+        this.tabs.delete(t.id);
+        const page = await this.context.newPage();
+        const nt = await this.registerTab(page);
+        this.activeTabId = nt.id;
+        if (url && url !== 'about:blank') await reopen(page, url);
+      }
+    }
+    this.timeline.append('session_recovered', { reopened, failed });
+    return { reopened, failed };
+  }
+
+  async close(reason: 'closed' | 'cancelled' | 'expired' = 'closed'): Promise<void> {
+    if (this.state === 'closed' || this.state === 'cancelled' || this.state === 'expired') return;
+    this.state = reason;
+    this.closedReason = reason;
+    this.approvals.expireSession(this.id);
+    this.timeline.append('session_closed', { reason, actions: this.actionsCount, artifacts: this.artifacts.list().length });
+    try {
+      if (this.browser?.launched) await this.provider.closeBrowser(this.browser);
+      else if (this.context) await this.context.close();
+    } catch {
+      /* already gone */
+    }
+    await this.timeline.close();
+  }
+
+  private lock: Promise<unknown> = Promise.resolve();
+
+  /** Serialize state-changing operations so action/event attribution stays correct. */
+  exclusive<T>(fn: () => Promise<T>): Promise<T> {
+    const go = async () => {
+      // Never act on a tab whose guards are still attaching, or while a policy correction is in flight.
+      await Promise.all([...this.tabs.values()].flatMap((t) => [t.ready, t.correction]).filter(Boolean));
+      return fn();
+    };
+    const run = this.lock.then(go, go);
+    this.lock = run.catch(() => undefined);
+    return run;
+  }
+
+  // ---------------------------------------------------------------- guards
+
+  ensureUsable(kind: 'read' | 'act'): void {
+    if (this.state === 'active' && Date.now() > this.expiresAt) {
+      void this.close('expired');
+    }
+    switch (this.state) {
+      case 'active':
+        break;
+      case 'paused':
+        if (kind === 'act') throw new AbrError('SESSION_PAUSED', 'An operator paused this session; actions are blocked until it is resumed', { recoverable: true });
+        break;
+      case 'crashed':
+        throw new AbrError('BROWSER_DISCONNECTED', 'The browser process crashed or disconnected', {
+          recoverable: true,
+          hint: 'Call browser_session_recover to relaunch; existing evidence is preserved. Do not assume earlier page state survived.',
+        });
+      default:
+        throw new AbrError('SESSION_NOT_ACTIVE', `Session is ${this.state}`, { recoverable: false });
+    }
+    if (kind === 'act' && this.actionsCount >= this.policy.config.max_actions) {
+      throw new AbrError('ACTION_BUDGET_EXCEEDED', `Action budget of ${this.policy.config.max_actions} exhausted`);
+    }
+  }
+
+  // ---------------------------------------------------------------- tabs
+
+  activeTab(): TabState {
+    const t = this.tabs.get(this.activeTabId);
+    if (t && !t.closed) return t;
+    const first = [...this.tabs.values()].find((x) => !x.closed);
+    if (!first) throw new AbrError('NO_TAB', 'Session has no open tab; open one with browser_tabs {op:"new"}');
+    this.activeTabId = first.id;
+    return first;
+  }
+
+  getTab(tabId?: string): TabState {
+    if (!tabId) return this.activeTab();
+    const t = this.tabs.get(tabId);
+    if (!t || t.closed) throw new AbrError('TAB_NOT_FOUND', `No open tab ${tabId} in this session`);
+    return t;
+  }
+
+  findTabByPage(page: Page): TabState | undefined {
+    return [...this.tabs.values()].find((t) => t.page === page);
+  }
+
+  frameId(tab: TabState, frame: Frame): string {
+    if (frame === tab.page.mainFrame()) return 'main';
+    let id = tab.frameIds.get(frame);
+    if (!id) {
+      id = `f${++tab.frameCounter}`;
+      tab.frameIds.set(frame, id);
+    }
+    return id;
+  }
+
+  frameById(tab: TabState, id: string): Frame | undefined {
+    if (id === 'main') return tab.page.mainFrame();
+    for (const f of tab.page.frames()) if (tab.frameIds.get(f) === id) return f;
+    return undefined;
+  }
+
+  async registerTab(page: Page): Promise<TabState> {
+    const existing = this.findTabByPage(page);
+    if (existing) {
+      await existing.ready;
+      return existing;
+    }
+    const open = [...this.tabs.values()].filter((t) => !t.closed).length;
+    const tab: TabState = {
+      id: shortId('tab'),
+      page,
+      created_at: nowIso(),
+      revision: 0,
+      refBase: 1,
+      refs: new Map(),
+      frameIds: new Map(),
+      frameCounter: 0,
+      screenshots: new Map(),
+      crashed: false,
+      closed: false,
+      lastUrl: page.url(),
+    };
+    this.tabs.set(tab.id, tab);
+    if (!this.activeTabId) this.activeTabId = tab.id;
+    tab.ready = this.setupTab(tab, open);
+    await tab.ready;
+    return tab;
+  }
+
+  private async setupTab(tab: TabState, open: number): Promise<void> {
+    const page = tab.page;
+    const opener = await page.opener().catch(() => null);
+    if (opener) tab.opener_tab_id = this.findTabByPage(opener)?.id;
+    if (open >= this.policy.config.max_tabs) {
+      this.timeline.append('policy_block', { reason: `tab limit ${this.policy.config.max_tabs} reached; new tab closed` }, { tab_id: tab.id });
+      tab.closed = true;
+      tab.closedByAgent = true;
+      await page.close().catch(() => undefined);
+      return;
+    }
+    page.setDefaultTimeout(this.policy.config.action_timeout_ms);
+    page.setDefaultNavigationTimeout(this.policy.config.navigation_timeout_ms);
+    this.wirePage(tab);
+    if (this.browser.engine === 'chromium') {
+      try {
+        tab.cdp = await CdpPageAdapter.attach(this.context, page, {
+          onLog: (e) => {
+            if (e.source === 'console-api') return;
+            this.pushConsole({ tab_id: tab.id, source: 'browser_log', level: e.level, text: `[${e.source}] ${this.redactor.text(truncate(e.text, 2000))}`, location: e.url ? this.redactor.url(e.url) : undefined });
+          },
+          // Playwright's route handler never sees redirect hops; the CDP Fetch interceptor does.
+          redirectGuard: (url, resourceType) => this.policy.origin.check(url, resourceType === 'Document' ? 'navigation' : 'subresource'),
+          onRedirectBlocked: (url, reason) => {
+            this.redirectBlocks.set(url, `redirect to ${this.redactor.url(url)} blocked: ${reason}`);
+            if (this.redirectBlocks.size > 200) this.redirectBlocks.delete(this.redirectBlocks.keys().next().value!);
+            this.timeline.append('policy_block', { url: this.redactor.url(url), kind: 'redirect', reason, redirected: true }, { tab_id: tab.id, action_id: this.currentActionId });
+          },
+          onLifecycle: (e) => {
+            if (['DOMContentLoaded', 'load', 'networkIdle', 'firstContentfulPaint', 'firstMeaningfulPaint', 'init'].includes(e.name)) {
+              this.lifecycle.push({ tab_id: tab.id, name: e.name, frame: e.frame_id, seq: this.timeline.seq });
+              if (this.lifecycle.length > MAX_RECORDS) this.lifecycle.splice(0, 500);
+            }
+          },
+        });
+      } catch (e) {
+        logger.warn('cdp attach failed', { error: (e as Error).message });
+      }
+    }
+    this.timeline.append(tab.opener_tab_id ? 'popup_opened' : 'tab_opened', { url: page.url(), opener_tab_id: tab.opener_tab_id }, { tab_id: tab.id });
+  }
+
+  private wirePage(tab: TabState): void {
+    const page = tab.page;
+    page.on('console', (msg: ConsoleMessage) => {
+      const loc = msg.location();
+      this.pushConsole({
+        tab_id: tab.id,
+        source: 'console',
+        level: msg.type(),
+        text: this.redactor.text(truncate(msg.text(), 2000)),
+        location: loc.url ? `${this.redactor.url(loc.url)}:${loc.lineNumber}:${loc.columnNumber}` : undefined,
+      });
+    });
+    page.on('pageerror', (err: Error) => {
+      this.pushConsole({
+        tab_id: tab.id,
+        source: 'page_error',
+        level: 'error',
+        text: this.redactor.text(truncate(`${err.name}: ${err.message}`, 2000)),
+        stack: this.redactor.text(truncate(err.stack, 3000)),
+      });
+    });
+    page.on('request', (req) => this.onRequest(tab, req));
+    page.on('response', (res) => {
+      const rec = this.byRequest.get(res.request());
+      if (!rec) return;
+      rec.status = res.status();
+      rec.status_text = res.statusText();
+      rec.ok = res.ok();
+      rec.from_service_worker = res.fromServiceWorker();
+      const headers = res.headers();
+      rec.mime = headers['content-type'];
+      rec.response_headers = this.policy.config.allow_sensitive_data ? headers : this.redactor.headers(headers);
+    });
+    page.on('requestfinished', (req) => void this.onRequestDone(req, undefined));
+    page.on('requestfailed', (req) => void this.onRequestDone(req, req.failure()?.errorText ?? 'failed'));
+    page.on('dialog', (d: Dialog) => void this.onDialog(tab, d));
+    page.on('download', (dl: Download) => void this.onDownload(tab, dl));
+    page.on('framenavigated', (frame: Frame) => {
+      if (frame === page.mainFrame()) {
+        tab.lastUrl = frame.url();
+        tab.revision++;
+        this.timeline.append('navigation', { url: this.redactor.url(frame.url()) }, { tab_id: tab.id, action_id: this.currentActionId });
+        // chrome-error:// is the browser's own page for a failed/blocked navigation: nothing loaded.
+        const d = frame.url().startsWith('chrome-error://') ? undefined : this.policy.origin.checkSync(frame.url(), 'navigation');
+        if (d && !d.allowed) {
+          this.timeline.append('policy_violation', { url: this.redactor.url(frame.url()), reason: d.reason, response: 'navigated to about:blank' }, { tab_id: tab.id });
+          tab.correction = page
+            .goto('about:blank')
+            .then(() => undefined, () => undefined)
+            .finally(() => {
+              tab.correction = undefined;
+            });
+        }
+      }
+    });
+    page.on('crash', () => {
+      tab.crashed = true;
+      this.timeline.append('tab_crashed', { url: tab.lastUrl }, { tab_id: tab.id });
+    });
+    page.on('close', () => {
+      tab.closed = true;
+      this.timeline.append('tab_closed', {}, { tab_id: tab.id });
+      if (this.activeTabId === tab.id) {
+        const next = [...this.tabs.values()].find((t) => !t.closed);
+        this.activeTabId = next?.id ?? '';
+      }
+    });
+  }
+
+  // ---------------------------------------------------------------- network
+
+  private async onRoute(route: Route): Promise<void> {
+    const req = route.request();
+    const kind = req.isNavigationRequest() ? 'navigation' : 'subresource';
+    let decision;
+    try {
+      decision = await this.policy.origin.check(req.url(), kind);
+    } catch (e) {
+      decision = { allowed: false, reason: `policy check failed: ${(e as Error).message}` };
+    }
+    if (!decision.allowed) {
+      this.blockedRequests.set(req, decision.reason);
+      this.timeline.append('policy_block', { url: this.redactor.url(req.url()), kind, reason: decision.reason, redirected: !!req.redirectedFrom() }, { action_id: this.currentActionId });
+      await route.abort('blockedbyclient').catch(() => undefined);
+      return;
+    }
+    await route.fallback().catch(() => undefined);
+  }
+
+  private onWebSocket(ws: WebSocketRoute): void {
+    const url = ws.url();
+    void this.policy.origin.check(url, 'subresource').then((d) => {
+      if (!d.allowed) {
+        this.timeline.append('policy_block', { url: this.redactor.url(url), kind: 'websocket', reason: d.reason });
+        void ws.close({ code: 1008, reason: 'blocked by policy' }).catch(() => undefined);
+      } else {
+        ws.connectToServer();
+      }
+    });
+  }
+
+  private onRequest(tab: TabState, req: Request): void {
+    this.inflight++;
+    const frame = req.frame?.();
+    const rec: NetworkRecord = {
+      request_id: shortId('req'),
+      seq: this.timeline.seq,
+      tab_id: tab.id,
+      frame_url: frame && frame !== tab.page.mainFrame() ? this.redactor.url(frame.url()) : undefined,
+      method: req.method(),
+      url: this.redactor.url(req.url()),
+      resource_type: req.resourceType(),
+      is_navigation: req.isNavigationRequest(),
+      started_at: nowIso(),
+      action_id: this.currentActionId,
+      finished: false,
+      redirected_from: req.redirectedFrom() ? this.redactor.url(req.redirectedFrom()!.url()) : undefined,
+    };
+    const headers = req.headers();
+    rec.request_headers = this.policy.config.allow_sensitive_data ? headers : this.redactor.headers(headers);
+    const post = req.postData();
+    if (post) rec.request_body = truncate(this.redactor.body(post, headers['content-type']), 8000);
+    this.byRequest.set(req, rec);
+    this.network.push(rec);
+    if (this.network.length > MAX_RECORDS) this.network.splice(0, 500);
+  }
+
+  private async onRequestDone(req: Request, failure: string | undefined): Promise<void> {
+    this.inflight = Math.max(0, this.inflight - 1);
+    const rec = this.byRequest.get(req);
+    if (!rec) return;
+    rec.finished = true;
+    const blocked = this.blockedRequests.get(req) ?? (failure && /BLOCKED_BY_CLIENT/.test(failure) ? this.redirectBlocks.get(req.url()) : undefined);
+    if (blocked) rec.blocked_by_policy = blocked;
+    if (failure) {
+      rec.failure = blocked ? `blocked by policy: ${blocked}` : failure;
+      this.timeline.append('request_failed', { request_id: rec.request_id, url: rec.url, failure: rec.failure, resource_type: rec.resource_type }, { tab_id: rec.tab_id, action_id: rec.action_id });
+    } else if (rec.status && rec.status >= 400) {
+      this.timeline.append('http_error', { request_id: rec.request_id, url: rec.url, status: rec.status, method: rec.method }, { tab_id: rec.tab_id, action_id: rec.action_id });
+    }
+    try {
+      const t = req.timing();
+      const span = (a: number, b: number) => (a >= 0 && b >= 0 ? Math.round(b - a) : undefined);
+      rec.timing = {
+        dns_ms: span(t.domainLookupStart, t.domainLookupEnd),
+        connect_ms: span(t.connectStart, t.connectEnd),
+        ttfb_ms: span(t.requestStart, t.responseStart),
+        total_ms: t.responseEnd >= 0 ? Math.round(t.responseEnd) : undefined,
+      };
+    } catch {
+      /* timing unavailable */
+    }
+    if (!failure && (rec.resource_type === 'xhr' || rec.resource_type === 'fetch')) {
+      try {
+        const res = await req.response();
+        if (res) {
+          const ct = res.headers()['content-type'] ?? '';
+          const buf = await res.body();
+          rec.response_bytes = buf.length;
+          if (TEXTUAL.test(ct)) {
+            const text = buf.subarray(0, BODY_CAPTURE_LIMIT).toString('utf8');
+            rec.response_body = this.policy.config.allow_sensitive_data ? text : this.redactor.body(text, ct);
+            if (buf.length > BODY_CAPTURE_LIMIT) rec.body_note = `truncated to ${BODY_CAPTURE_LIMIT} bytes`;
+          } else {
+            rec.body_note = `non-text body (${ct || 'unknown type'}) not captured`;
+          }
+        }
+      } catch (e) {
+        rec.body_note = `body unavailable: ${(e as Error).message.split('\n')[0]}`;
+      }
+    }
+  }
+
+  /** Wait until no requests have been in flight for `quietMs`, bounded by `maxMs`. */
+  async settle(maxMs = 1500, quietMs = 250): Promise<boolean> {
+    const end = Date.now() + maxMs;
+    let quietSince = this.inflight === 0 ? Date.now() : 0;
+    while (Date.now() < end) {
+      if (this.inflight === 0) {
+        if (!quietSince) quietSince = Date.now();
+        if (Date.now() - quietSince >= quietMs) return true;
+      } else quietSince = 0;
+      await sleep(40);
+    }
+    return this.inflight === 0;
+  }
+
+  // ---------------------------------------------------------------- console / dialogs / downloads
+
+  private pushConsole(r: Omit<ConsoleRecord, 'seq' | 'ts' | 'action_id'>): void {
+    const rec: ConsoleRecord = { ...r, seq: this.timeline.seq, ts: nowIso(), action_id: this.currentActionId };
+    this.consoleLog.push(rec);
+    if (this.consoleLog.length > MAX_RECORDS) this.consoleLog.splice(0, 500);
+    if (r.source === 'page_error') this.timeline.append('page_error', { message: r.text }, { tab_id: r.tab_id, action_id: this.currentActionId });
+    else if (r.level === 'error') this.timeline.append('console_error', { text: truncate(r.text, 300), source: r.source }, { tab_id: r.tab_id, action_id: this.currentActionId });
+  }
+
+  private async onDialog(tab: TabState, d: Dialog): Promise<void> {
+    const armed = tab.armedDialog;
+    tab.armedDialog = undefined;
+    let accept: boolean;
+    let by: string;
+    if (armed) {
+      accept = armed.accept;
+      by = 'armed by agent';
+    } else {
+      // Safe defaults: acknowledge alerts, decline confirms/prompts, allow leaving the page.
+      accept = d.type() === 'alert' || d.type() === 'beforeunload';
+      by = 'default policy';
+    }
+    try {
+      if (accept) await d.accept(armed?.prompt_text);
+      else await d.dismiss();
+    } catch {
+      /* page went away */
+    }
+    this.timeline.append(
+      'dialog',
+      { type: d.type(), message: this.redactor.text(truncate(d.message(), 500)), handled: accept ? 'accepted' : 'dismissed', by, untrusted_page_content: true },
+      { tab_id: tab.id, action_id: this.currentActionId },
+    );
+  }
+
+  private async onDownload(tab: TabState, dl: Download): Promise<void> {
+    const actionId = this.currentActionId;
+    const safe = basename(dl.suggestedFilename()).replace(/[^A-Za-z0-9._-]/g, '_').slice(0, 120) || 'download.bin';
+    const path = join(this.dirs.downloads, `${shortId('dl')}_${safe}`);
+    try {
+      await dl.saveAs(path);
+      const size = statSync(path).size;
+      if (size > this.policy.config.max_download_bytes) {
+        unlinkSync(path);
+        this.timeline.append('download', { filename: safe, error: `exceeds max_download_bytes (${size})` }, { tab_id: tab.id, action_id: actionId });
+        return;
+      }
+      const meta = this.artifacts.put(readFileSync(path), {
+        kind: 'download',
+        mime: 'application/octet-stream',
+        tab_id: tab.id,
+        action_id: actionId,
+        url: this.redactor.url(dl.url()),
+        description: `Downloaded file ${safe} (stored, never executed)`,
+      });
+      this.addEvidence({ source: 'download', kind: 'download', action_id: actionId, tab_id: tab.id, artifact_id: meta.artifact_id, sha256: meta.sha256, summary: `download ${safe} (${size} bytes)` });
+      this.timeline.append('download', { filename: safe, bytes: size, artifact_id: meta.artifact_id, sha256: meta.sha256 }, { tab_id: tab.id, action_id: actionId });
+    } catch (e) {
+      this.timeline.append('download', { filename: safe, error: (e as Error).message.split('\n')[0] }, { tab_id: tab.id, action_id: actionId });
+    }
+  }
+
+  // ---------------------------------------------------------------- evidence helpers
+
+  addEvidence(item: Omit<EvidenceItem, 'evidence_id' | 'session_id' | 'task_id' | 'seq' | 'captured_at'>): EvidenceItem {
+    const ev: EvidenceItem = { evidence_id: newId('ev'), session_id: this.id, task_id: this.taskId, seq: this.timeline.seq, captured_at: nowIso(), ...item };
+    this.evidence.push(ev);
+    return ev;
+  }
+
+  async layoutSignature(tab: TabState): Promise<string> {
+    return (await tab.page.evaluate(pageFn('layoutSignature') as () => string)) as string;
+  }
+
+  async pageState(tab: TabState): Promise<Record<string, unknown>> {
+    return (await tab.page.evaluate(pageFn('pageState') as () => Record<string, unknown>)) as Record<string, unknown>;
+  }
+
+  /** Capture a screenshot as an immutable artifact. Password fields are masked. */
+  async screenshot(
+    tab: TabState,
+    opts: { kind: 'viewport' | 'full_page' | 'element'; element?: import('playwright').ElementHandle | import('playwright').Locator; action_id?: string; observation_id?: string; mask_selectors?: string[] },
+  ): Promise<ArtifactMeta> {
+    const page = tab.page;
+    const mask = [page.locator('input[type=password]'), ...(opts.mask_selectors ?? []).map((s) => page.locator(s))];
+    let buf: Buffer;
+    if (opts.kind === 'element' && opts.element) {
+      buf = await opts.element.screenshot({ mask, timeout: this.policy.config.action_timeout_ms });
+    } else {
+      buf = await page.screenshot({ fullPage: opts.kind === 'full_page', mask, timeout: this.policy.config.action_timeout_ms });
+    }
+    const st = (await this.pageState(tab).catch(() => ({}))) as { scroll_x?: number; scroll_y?: number; viewport?: { width: number; height: number; device_scale_factor: number } };
+    const sig = await this.layoutSignature(tab).catch(() => '');
+    const meta = this.artifacts.put(buf, {
+      kind: `screenshot_${opts.kind}`,
+      mime: 'image/png',
+      tab_id: tab.id,
+      url: this.redactor.url(page.url()),
+      action_id: opts.action_id,
+      observation_id: opts.observation_id,
+      redaction: ['password_inputs_masked', ...(opts.mask_selectors?.length ? ['custom_mask'] : [])],
+      visual:
+        opts.kind === 'viewport'
+          ? {
+              scroll_x: st.scroll_x ?? 0,
+              scroll_y: st.scroll_y ?? 0,
+              viewport_width: st.viewport?.width ?? 0,
+              viewport_height: st.viewport?.height ?? 0,
+              device_scale_factor: st.viewport?.device_scale_factor ?? 1,
+              layout_signature: sig,
+              url: page.url(),
+            }
+          : undefined,
+    });
+    if (opts.kind === 'viewport') {
+      tab.screenshots.set(meta.artifact_id, {
+        artifact_id: meta.artifact_id,
+        tab_id: tab.id,
+        url: page.url(),
+        layout_signature: sig,
+        scroll_x: st.scroll_x ?? 0,
+        scroll_y: st.scroll_y ?? 0,
+        viewport_width: st.viewport?.width ?? 0,
+        viewport_height: st.viewport?.height ?? 0,
+        captured_at: Date.now(),
+      });
+    }
+    this.addEvidence({ source: 'screenshot', kind: meta.kind, action_id: opts.action_id, observation_id: opts.observation_id, tab_id: tab.id, url: meta.url, artifact_id: meta.artifact_id, sha256: meta.sha256, redaction: { applied: true, rules: meta.redaction ?? [] }, summary: `${opts.kind} screenshot of ${meta.url}` });
+    return meta;
+  }
+
+  summary(): Record<string, unknown> {
+    let tabs: unknown[] = [];
+    try {
+      tabs = [...this.tabs.values()]
+        .filter((t) => !t.closed)
+        .map((t) => ({ tab_id: t.id, url: this.redactor.url(t.page.url()), active: t.id === this.activeTabId, opener_tab_id: t.opener_tab_id, crashed: t.crashed || undefined }));
+    } catch {
+      /* browser gone */
+    }
+    return {
+      session_id: this.id,
+      task_id: this.taskId,
+      label: this.label,
+      state: this.state,
+      created_at: this.createdAt,
+      expires_at: new Date(this.expiresAt).toISOString(),
+      permission_level: this.policy.config.level,
+      allowed_origins: this.policy.config.allowed_origins,
+      side_effect_policy: this.policy.config.side_effect_policy,
+      tabs,
+      active_tab_id: this.activeTabId,
+      counters: {
+        actions: this.actionsCount,
+        actions_remaining: this.policy.config.max_actions - this.actionsCount,
+        observations: this.observationsCount,
+        requests: this.network.length,
+        failed_requests: this.network.filter((r) => r.failure || (r.status ?? 0) >= 400).length,
+        console_errors: this.consoleLog.filter((c) => c.level === 'error' && c.source === 'console').length,
+        page_errors: this.consoleLog.filter((c) => c.source === 'page_error').length,
+        artifacts: this.artifacts.list().length,
+        artifact_bytes: this.artifacts.bytesUsed,
+        events: this.timeline.seq,
+      },
+      pending_approvals: this.approvals.list({ session_id: this.id, status: 'pending' }).map((a) => ({ approval_id: a.approval_id, summary: a.summary })),
+    };
+  }
+}

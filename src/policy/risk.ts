@@ -1,0 +1,111 @@
+import type { RiskClass } from './policy.js';
+
+/**
+ * Heuristic classification of an input action's side-effect risk (spec §11.7).
+ *
+ * This is deliberately conservative and explainable. It cannot see the server, so it reasons
+ * about what the user-facing control says. Limitations are documented in docs/security-model.md:
+ * a control with a misleading label can evade it, which is why origin allow-lists and test
+ * environments remain the primary control.
+ */
+export interface RiskInput {
+  action: string;
+  /** Accessible name / text / value of the target, and of the form's submit control if relevant. */
+  labels: string[];
+  /** Element facts gathered in the page. */
+  element?: { tag?: string; role?: string; type?: string; inForm?: boolean; formSubmitLabels?: string[]; href?: string };
+  side_effect_policy: 'test-data-only' | 'real-world';
+  /** The caller may raise (never lower) the risk. */
+  declared?: RiskClass;
+}
+
+export interface RiskAssessment {
+  risk: RiskClass;
+  reasons: string[];
+}
+
+const EXTERNAL_PATTERNS: Array<[RegExp, string]> = [
+  [/\b(pay|payment|purchase|buy|checkout|check out|place (the )?order|order now|confirm order|donate|subscribe|upgrade plan)\b/i, 'payment or purchase'],
+  [/\b(send|submit (application|payment)|publish|post (it|now|publicly)?|tweet|share publicly|go live)\b/i, 'sends or publishes content'],
+  [/\b(transfer|wire|withdraw)\b/i, 'moves money'],
+  [/\bdelete (my |the |your )?account\b|\bclose account\b|\bdeactivate\b|\bunsubscribe\b|\bcancel (my |the )?subscription\b/i, 'account-level destructive change'],
+  [/\b(change|reset) (password|email)\b|\bdisable (2fa|two-factor)\b/i, 'changes account security settings'],
+];
+
+const DELETE_PATTERN = /\b(delete|remove|destroy|erase|purge|wipe|drop)\b/i;
+const MUTATION_PATTERN = /\b(save|create|add|update|edit|rename|archive|restore|upload|import|approve|reject|register|sign up|signup)\b/i;
+const SUBMIT_TYPES = new Set(['submit', 'image']);
+
+const ORDER: RiskClass[] = ['none', 'interaction', 'mutation', 'external'];
+function max(a: RiskClass, b: RiskClass): RiskClass {
+  return ORDER.indexOf(a) >= ORDER.indexOf(b) ? a : b;
+}
+
+export function classifyRisk(input: RiskInput): RiskAssessment {
+  const reasons: string[] = [];
+  let risk: RiskClass = 'none';
+  const a = input.action;
+
+  // Pure observation-shaped input actions.
+  if (['hover', 'scroll', 'focus', 'blur', 'mouse_move'].includes(a)) {
+    risk = 'interaction';
+    reasons.push(`${a} changes only pointer/focus state`);
+  } else if (['fill', 'type', 'select', 'check', 'uncheck', 'clear'].includes(a)) {
+    risk = 'interaction';
+    reasons.push(`${a} edits a form control without submitting`);
+  } else if (a === 'upload') {
+    risk = 'mutation';
+    reasons.push('upload sends a file to the page');
+  } else if (a === 'handle_dialog') {
+    risk = 'interaction';
+    reasons.push('dialog response');
+  } else {
+    // click, dblclick, press, drag, coordinate clicks: may trigger behaviour.
+    risk = 'interaction';
+    reasons.push(`${a} may trigger page behaviour`);
+  }
+
+  const triggers = ['click', 'dblclick', 'press', 'tap', 'mouse_click', 'drag'].includes(a);
+  if (triggers) {
+    const labels = [...input.labels];
+    const isSubmitKey = a === 'press';
+    if (isSubmitKey || input.element?.type === 'submit' || SUBMIT_TYPES.has(input.element?.type ?? '')) {
+      labels.push(...(input.element?.formSubmitLabels ?? []));
+    }
+    const text = labels.filter(Boolean).join(' | ');
+    for (const [re, why] of EXTERNAL_PATTERNS) {
+      if (re.test(text)) {
+        risk = max(risk, 'external');
+        reasons.push(`control text matches "${why}" (${re.source.slice(0, 40)}…)`);
+      }
+    }
+    if (DELETE_PATTERN.test(text)) {
+      if (input.side_effect_policy === 'test-data-only') {
+        risk = max(risk, 'mutation');
+        reasons.push('delete-like control in a declared test environment');
+      } else {
+        risk = max(risk, 'external');
+        reasons.push('delete-like control outside a declared test environment');
+      }
+    } else if (MUTATION_PATTERN.test(text)) {
+      risk = max(risk, 'mutation');
+      reasons.push('control text suggests creating or changing data');
+    }
+    if ((input.element?.type === 'submit' || (isSubmitKey && input.element?.inForm)) && risk === 'interaction') {
+      reasons.push('submits a form (classified as interaction: no mutation/external wording found)');
+    }
+  }
+
+  if (input.declared && ORDER.indexOf(input.declared) > ORDER.indexOf(risk)) {
+    risk = input.declared;
+    reasons.push(`caller declared risk "${input.declared}"`);
+  }
+  return { risk, reasons };
+}
+
+/** Whether repeating the action after an uncertain outcome is safe (spec §6.4). */
+export function isRetrySafe(action: string, risk: RiskClass): boolean {
+  if (['hover', 'scroll', 'focus', 'blur', 'fill', 'select', 'check', 'uncheck', 'clear', 'mouse_move'].includes(action)) return true;
+  if (action === 'navigate' || action === 'reload' || action === 'back' || action === 'forward') return true;
+  return risk === 'none';
+}
