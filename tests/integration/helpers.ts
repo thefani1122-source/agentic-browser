@@ -23,7 +23,7 @@ export interface Harness {
 export async function harness(cfg: Partial<ServerConfig> = {}): Promise<Harness> {
   const app = await startTestApp();
   const dataDir = mkdtempSync(join(tmpdir(), 'abr-it-'));
-  const svc = new BrowserService({ ...DEFAULT_SERVER_CONFIG, data_dir: dataDir, max_level: 'external_side_effects', test_origins: [app.url], ...cfg });
+  const svc = new BrowserService({ ...DEFAULT_SERVER_CONFIG, data_dir: dataDir, max_level: 'external_side_effects', test_origins: [app.url], private_origins: [app.url, app.otherUrl], ...cfg });
   const callRaw = async (tool: string, input: Record<string, unknown> = {}) => (await svc.call(tool, input)) as { data: any; images?: any[] };
   const call = async (tool: string, input: Record<string, unknown> = {}) => (await callRaw(tool, input)).data;
   const session = async (extra: Record<string, unknown> = {}) => {

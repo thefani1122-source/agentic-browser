@@ -37,7 +37,7 @@ test('origin policy: allow-list, private network, metadata, schemes', async () =
   assert.equal(open.checkSync('http://10.0.0.5/', 'navigation')?.allowed, false, '* never includes private ranges');
   assert.equal(open.checkSync('http://localhost:8080/', 'navigation')?.allowed, false);
   assert.equal(open.checkSync('http://169.254.169.254/', 'navigation')?.allowed, false);
-  assert.equal((await open.check('http://localhost.localdomain.invalid/', 'navigation')).allowed, true, 'unresolvable hosts are left to the browser');
+  assert.equal((await open.check('http://localhost.localdomain.invalid/', 'navigation')).allowed, false, 'DNS failure fails closed (the old fail-open behaviour was a vulnerability)');
 
   const meta = new OriginPolicy({ allowed_origins: ['http://169.254.169.254'], block_private_network: false, subresources: 'allow_public' });
   assert.equal(meta.checkSync('http://169.254.169.254/', 'navigation')?.allowed, false, 'metadata stays denied even when listed');

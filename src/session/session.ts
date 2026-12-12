@@ -15,6 +15,8 @@ import { ArtifactStore } from '../evidence/artifacts.js';
 import { Timeline } from '../evidence/timeline.js';
 import { VITALS_INIT, pageFn } from '../observation/inpage.js';
 import type { ApprovalManager } from '../policy/approvals.js';
+import { EgressProxy } from '../network/egress-proxy.js';
+import type { HostResolver } from '../policy/network.js';
 import { SessionPolicy, type SessionPolicyConfig } from '../policy/policy.js';
 import { Redactor, type RedactionOptions } from '../policy/redact.js';
 import type { BrowserHandle, BrowserProvider, EngineName } from '../provider/types.js';
@@ -121,6 +123,11 @@ export interface SessionCreateOptions {
   start_url?: string;
   label?: string;
   connect_endpoint?: string;
+  /** How the effective network policy was derived (server / task grant / request / effective). */
+  network_layers?: unknown;
+  chromium_sandbox?: boolean;
+  /** Principal that created the session; other agent principals cannot see it. */
+  owner?: string;
 }
 
 const MAX_RECORDS = 3000;
@@ -160,16 +167,27 @@ export class Session {
   /** Redirect hops blocked by the CDP interceptor, by URL (they have no Route object). */
   private redirectBlocks = new Map<string, string>();
   private contextOptions!: BrowserContextOptions;
+  /** Network enforcement below the browser: every context's traffic goes through it. */
+  readonly egress: EgressProxy;
+  readonly owner?: string;
 
   constructor(
     readonly opts: SessionCreateOptions,
     readonly dataDir: string,
     readonly provider: BrowserProvider,
     readonly approvals: ApprovalManager,
+    resolver?: HostResolver,
   ) {
     this.taskId = opts.task_id || newId('task');
     this.label = opts.label;
-    this.policy = new SessionPolicy(opts.policy);
+    this.owner = opts.owner;
+    this.policy = new SessionPolicy(opts.policy, resolver);
+    this.egress = new EgressProxy(() => this.policy.origin, {
+      onDecision: (e) => {
+        if (e.allowed) return;
+        this.timeline.append('policy_block', { url: `${e.kind === 'connect' ? 'tunnel' : 'http'}://${e.host}:${e.port}`, kind: 'egress', layer: 'egress_proxy', reason: e.reason }, { action_id: this.currentActionId });
+      },
+    });
     this.redactor = new Redactor({ ...opts.redaction });
     this.expiresAt = Date.now() + opts.policy.max_duration_ms;
     const root = join(dataDir, 'sessions', this.id);
@@ -182,12 +200,17 @@ export class Session {
 
   // ---------------------------------------------------------------- lifecycle
 
+  private launchOptions() {
+    return { engine: this.opts.engine, headless: this.opts.headless, downloadsPath: this.dirs.downloads, chromiumSandbox: this.opts.chromium_sandbox };
+  }
+
   async start(allowConnect: boolean): Promise<void> {
+    await this.egress.start();
     if (this.opts.connect_endpoint) {
       if (!allowConnect) throw new AbrError('BLOCKED_BY_POLICY', 'Connecting to an existing browser is disabled on this server (--allow-cdp-connect)');
       this.browser = await this.provider.connect({ engine: 'chromium', endpoint: this.opts.connect_endpoint });
     } else {
-      this.browser = await this.provider.launch({ engine: this.opts.engine, headless: this.opts.headless, downloadsPath: this.dirs.downloads });
+      this.browser = await this.provider.launch(this.launchOptions());
     }
     this.capabilities = await this.provider.listCapabilities(this.browser);
     if (this.opts.connect_endpoint) this.capabilities.mode.location = 'remote';
@@ -227,6 +250,9 @@ export class Session {
       serviceWorkers: 'block',
       ignoreHTTPSErrors: false,
       bypassCSP: false,
+      // Layer 3 of the network boundary: all of this context's traffic, from every frame, worker,
+      // popup and redirect hop, goes through the session's egress proxy. No bypass list.
+      proxy: { server: this.egress.serverUrl, username: this.egress.username, password: this.egress.password },
     };
     const ctx = await this.provider.createContext(this.browser, this.contextOptions);
     this.context = ctx.context;
@@ -272,7 +298,7 @@ export class Session {
       await this.provider.closeBrowser(this.browser).catch(() => undefined);
       this.tabs.clear();
       this.activeTabId = '';
-      this.browser = await this.provider.launch({ engine: this.opts.engine, headless: this.opts.headless, downloadsPath: this.dirs.downloads });
+      this.browser = await this.provider.launch(this.launchOptions());
       this.browser.browser.on('disconnected', () => this.onBrowserDisconnected());
       await this.openContext();
       this.state = 'active';
@@ -311,6 +337,7 @@ export class Session {
     } catch {
       /* already gone */
     }
+    await this.egress.stop().catch(() => undefined);
     await this.timeline.close();
   }
 
@@ -491,6 +518,17 @@ export class Session {
       rec.ok = res.ok();
       rec.from_service_worker = res.fromServiceWorker();
       const headers = res.headers();
+      if (headers['x-abr-blocked'] && res.status() === 403) {
+        // A 403 synthesised by the egress proxy: the destination was never contacted.
+        let reason = headers['x-abr-blocked'];
+        try {
+          reason = decodeURIComponent(reason);
+        } catch {
+          /* keep raw */
+        }
+        rec.blocked_by_policy = `egress proxy: ${reason}`;
+        this.blockedRequests.set(res.request(), rec.blocked_by_policy);
+      }
       rec.mime = headers['content-type'];
       rec.response_headers = this.policy.config.allow_sensitive_data ? headers : this.redactor.headers(headers);
     });
@@ -798,7 +836,12 @@ export class Session {
       expires_at: new Date(this.expiresAt).toISOString(),
       permission_level: this.policy.config.level,
       allowed_origins: this.policy.config.allowed_origins,
+      private_origins: this.policy.config.private_origins,
+      test_origins: this.policy.config.test_origins,
       side_effect_policy: this.policy.config.side_effect_policy,
+      network_policy: this.opts.network_layers,
+      egress: { enforced_by: 'per-session proxy', ...this.egress.stats },
+      chromium_sandbox: !!this.opts.chromium_sandbox,
       tabs,
       active_tab_id: this.activeTabId,
       counters: {

@@ -32,7 +32,7 @@ const sid = { session_id: z.string().describe('Session id from browser_session_c
 const tabOpt = { tab_id: z.string().optional().describe('Tab id; defaults to the active tab') };
 
 function statusFromError(code: string): string {
-  if (['TAB_LIMIT', 'BLOCKED_BY_POLICY', 'PERMISSION_LEVEL', 'SESSION_PAUSED', 'ORIGIN_NOT_ALLOWED', 'PATH_OUTSIDE_SANDBOX', 'ACTION_BUDGET_EXCEEDED', 'SENSITIVE_DATA_NOT_ALLOWED'].includes(code)) return 'blocked_by_policy';
+  if (['TAB_LIMIT', 'POLICY_ESCALATION_DENIED', 'WRITE_BLOCKED', 'BLOCKED_BY_POLICY', 'PERMISSION_LEVEL', 'SESSION_PAUSED', 'ORIGIN_NOT_ALLOWED', 'PATH_OUTSIDE_SANDBOX', 'ACTION_BUDGET_EXCEEDED', 'SENSITIVE_DATA_NOT_ALLOWED'].includes(code)) return 'blocked_by_policy';
   if (['UNSUPPORTED', 'UNSUPPORTED_ENGINE', 'CDP_METHOD_NOT_ALLOWED'].includes(code)) return 'unsupported';
   if (code === 'AMBIGUOUS_TARGET') return 'ambiguous_target';
   if (code.startsWith('STALE') || code === 'UNKNOWN_ELEMENT_REFERENCE' || code === 'UNKNOWN_SCREENSHOT') return 'stale_element_reference';
@@ -114,7 +114,11 @@ export class BrowserService {
         task_id: z.string().optional().describe('Your task identifier, for correlating evidence'),
         label: z.string().optional(),
         permission_level: z.enum(PERMISSION_LEVELS).optional().describe('Default "interact". Server ceiling applies.'),
-        allowed_origins: z.array(z.string()).optional().describe('e.g. ["http://127.0.0.1:3000"]. "*" = any public origin. Private/loopback addresses must be listed explicitly. Default: server default (public web only).'),
+        allowed_origins: z
+          .array(z.string())
+          .optional()
+          .describe('Narrow the network scope, e.g. ["https://app.example.com"]. "*" = any public origin. Can only narrow what the operator allows: private/loopback origins work only if the operator granted them. Requests outside the server policy are rejected (POLICY_ESCALATION_DENIED). Default: the server defaults.'),
+        block_private_network: z.boolean().optional().describe('Always true. Agents cannot turn private-network protection off; false is rejected.'),
         side_effect_policy: z.enum(['test-data-only', 'real-world']).optional().describe('"test-data-only" if every allowed origin is a test environment (delete of test records becomes a mutation instead of an external side effect).'),
         start_url: z.string().optional(),
         viewport: z.object({ width: z.number().int().min(200).max(4000), height: z.number().int().min(200).max(4000) }).optional(),
@@ -132,7 +136,7 @@ export class BrowserService {
           .object({ max_actions: z.number().int().optional(), max_tabs: z.number().int().optional(), max_duration_ms: z.number().int().optional(), action_timeout_ms: z.number().int().optional(), navigation_timeout_ms: z.number().int().optional() })
           .optional(),
         connect_endpoint: z.string().optional().describe('Attach to an existing Chromium over CDP instead of launching. Only if the operator enabled it; grants access to that browser’s data.'),
-      }),
+      }).strict(),
       annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
       handler: async (input) => {
         const { session, warnings } = await this.manager.create(input);

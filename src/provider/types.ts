@@ -9,6 +9,8 @@ import type { BrowserCapabilities } from '../contracts/types.js';
 export type EngineName = 'chromium' | 'firefox' | 'webkit';
 
 export interface LaunchOptions {
+  /** Keep Chromium's OS sandbox on (needs a non-root user and user namespaces). */
+  chromiumSandbox?: boolean;
   engine: EngineName;
   headless: boolean;
   /** Extra args are never taken from the agent; only server configuration may set them. */

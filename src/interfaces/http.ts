@@ -136,6 +136,29 @@ export function createHttpServer(service: BrowserService, tokens: Tokens): Serve
           return res.end(data);
         }
       }
+      // ---- operator task grants (network permissions); agents can never create or change them
+      if (p === '/v1/grants' || p.startsWith('/v1/grants/')) {
+        if (who !== 'operator') return send(res, 403, { error: 'operator token required: agents cannot grant network permissions' });
+        if (req.method === 'GET' && p === '/v1/grants') return send(res, 200, { grants: [...service.manager.grants.values()] });
+        if (req.method === 'POST' && p === '/v1/grants') {
+          const b = (await body(req)) as Record<string, unknown>;
+          const str = (v: unknown) => (Array.isArray(v) ? v.map(String) : undefined);
+          if (typeof b.task_id !== 'string' || !b.task_id) return send(res, 400, { error: 'task_id is required' });
+          const g = service.manager.grant({
+            task_id: b.task_id,
+            allowed_origins: str(b.allowed_origins),
+            private_origins: str(b.private_origins),
+            test_origins: str(b.test_origins),
+            expires_at: typeof b.expires_at === 'string' ? b.expires_at : undefined,
+            note: typeof b.note === 'string' ? b.note.slice(0, 500) : undefined,
+            granted_by: 'operator',
+          });
+          return send(res, 200, { grant: g });
+        }
+        const gm = p.match(/^\/v1\/grants\/([A-Za-z0-9_.:-]+)$/);
+        if (req.method === 'DELETE' && gm) return send(res, 200, { revoked: service.manager.revokeGrant(gm[1]) });
+        return send(res, 404, { error: 'not found' });
+      }
       if (req.method === 'GET' && p === '/v1/approvals') {
         if (who !== 'operator') return send(res, 403, { error: 'operator token required' });
         const status = url.searchParams.get('status') as 'pending' | undefined;

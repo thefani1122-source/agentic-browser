@@ -9,6 +9,7 @@ import { createHttpServer, listen, loadOrCreateTokens } from './http.js';
 import { runMcpStdio } from './mcp.js';
 import { AbrClient } from '../sdk/client.js';
 import { probeEngines } from '../provider/playwright.js';
+import { parseOriginEntry } from '../policy/network.js';
 
 const HELP = `abr — Agentic Browser Runtime
 
@@ -31,7 +32,13 @@ Server options
   --data-dir DIR            where sessions, artifacts and tokens live (default .abr-data)
   --headed                  show the browser window
   --max-level LEVEL         ceiling: observe|interact|test_mutation|external_side_effects (default test_mutation)
-  --allowed-origin ORIGIN   default allowed origin for sessions that do not set one (repeatable; default *)
+  --allowed-origin ORIGIN   default origin for sessions that do not set one (repeatable; default *). A private or
+                            loopback origin given here is an operator grant (same as --private-origin)
+  --max-origin ORIGIN       public network maximum for every session (repeatable; default *)
+  --private-origin ORIGIN   exact origin that may reach private/loopback addresses (repeatable; operator grant)
+  --no-operator-grants      refuse runtime task grants (POST /v1/grants)
+  --dns-server IP[:PORT]    resolve with these DNS servers instead of the system resolver (repeatable)
+  --chromium-sandbox        keep Chromium's OS sandbox on (needs a non-root user; required by --profile production)
   --test-origin ORIGIN      origin whose data is disposable test data (repeatable)
   --allow-command NAME=CMD  register a test command connector, e.g. unit="npm test" (repeatable)
   --allow-cdp-connect       allow sessions to attach to an existing CDP endpoint (off by default)
@@ -51,6 +58,11 @@ const { values: opt, positionals } = parseArgs({
     headed: { type: 'boolean' },
     'max-level': { type: 'string' },
     'allowed-origin': { type: 'string', multiple: true },
+    'max-origin': { type: 'string', multiple: true },
+    'private-origin': { type: 'string', multiple: true },
+    'no-operator-grants': { type: 'boolean' },
+    'dns-server': { type: 'string', multiple: true },
+    'chromium-sandbox': { type: 'boolean' },
     'test-origin': { type: 'string', multiple: true },
     'allow-command': { type: 'string', multiple: true },
     'allow-cdp-connect': { type: 'boolean' },
@@ -74,12 +86,27 @@ function serverConfig(): ServerConfig {
     const parts = c.slice(i + 1).trim().split(/\s+/);
     commands[c.slice(0, i)] = { cmd: parts[0], args: parts.slice(1), cwd: process.cwd() };
   }
+  // Origins named on the command line come from the operator. Private ones become private grants.
+  const defaults = opt['allowed-origin'] ?? DEFAULT_SERVER_CONFIG.default_allowed_origins;
+  const isPrivate = (o: string) => {
+    try {
+      return parseOriginEntry(o, '--allowed-origin').privateSyntax;
+    } catch (e) {
+      fail((e as Error).message);
+    }
+  };
+  const privateOrigins = [...new Set([...(opt['private-origin'] ?? []), ...defaults.filter(isPrivate)])];
   return {
     ...DEFAULT_SERVER_CONFIG,
     data_dir: resolve(opt['data-dir'] ?? process.env.ABR_DATA_DIR ?? DEFAULT_SERVER_CONFIG.data_dir),
     headless: !opt.headed,
     max_level: lvl,
-    default_allowed_origins: opt['allowed-origin'] ?? DEFAULT_SERVER_CONFIG.default_allowed_origins,
+    allowed_origins: opt['max-origin'] ?? DEFAULT_SERVER_CONFIG.allowed_origins,
+    private_origins: privateOrigins,
+    allow_operator_grants: !opt['no-operator-grants'],
+    dns_servers: opt['dns-server'],
+    chromium_sandbox: !!opt['chromium-sandbox'],
+    default_allowed_origins: defaults,
     test_origins: opt['test-origin'] ?? [],
     commands,
     allow_cdp_connect: !!opt['allow-cdp-connect'],

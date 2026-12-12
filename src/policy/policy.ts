@@ -1,5 +1,6 @@
 import { PERMISSION_LEVELS, type PermissionLevel } from '../contracts/types.js';
 import { OriginPolicy, type OriginPolicyConfig } from './origin.js';
+import { canonicalOrigin, type HostResolver } from './network.js';
 
 /**
  * Session policy: permission level, origin rules, budgets and side-effect handling (spec §11).
@@ -10,6 +11,10 @@ export type RiskClass = 'none' | 'interaction' | 'mutation' | 'external';
 
 export interface SessionPolicyConfig extends OriginPolicyConfig {
   level: PermissionLevel;
+  /** Exact origins granted access to private addresses (computed, operator-derived). */
+  private_origins: string[];
+  /** Operator-registered test origins inside this session's scope (disposable data). */
+  test_origins: string[];
   /** "test-data-only": the allowed origins are an isolated test environment; deleting test records is a mutation, not an external side effect. */
   side_effect_policy: 'test-data-only' | 'real-world';
   /** Allows revealing raw cookie/storage values and sensitive headers. Only an operator can grant it. */
@@ -27,6 +32,8 @@ export interface SessionPolicyConfig extends OriginPolicyConfig {
 export const DEFAULT_POLICY: SessionPolicyConfig = {
   level: 'interact',
   allowed_origins: ['*'],
+  private_origins: [],
+  test_origins: [],
   block_private_network: true,
   subresources: 'allow_public',
   side_effect_policy: 'real-world',
@@ -70,8 +77,16 @@ export function requiredLevel(risk: RiskClass): PermissionLevel {
 
 export class SessionPolicy {
   readonly origin: OriginPolicy;
-  constructor(public readonly config: SessionPolicyConfig) {
-    this.origin = new OriginPolicy(config);
+  constructor(
+    public readonly config: SessionPolicyConfig,
+    resolver?: HostResolver,
+  ) {
+    this.origin = new OriginPolicy(config, resolver);
+  }
+  /** Whether a URL's origin is an operator-registered test origin of this session. */
+  isTestOrigin(url: string): boolean {
+    const key = canonicalOrigin(url);
+    return !!key && this.config.test_origins.includes(key);
   }
   allows(risk: RiskClass): boolean {
     return atLeast(this.config.level, requiredLevel(risk));
