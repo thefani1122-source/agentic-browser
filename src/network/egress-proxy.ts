@@ -207,6 +207,17 @@ export class EgressProxy {
     }
     const host = url.hostname.replace(/^\[|\]$/g, '');
     const port = Number(url.port || 80);
+    // Chromium marks the fetch of a service worker's main script with "Service-Worker: script".
+    // Service workers are not allowed in sessions (they outlive pages and see every request of
+    // their scope), so the script never reaches the server. Over HTTPS the header is inside the
+    // TLS tunnel; there the browser layer refuses registration instead.
+    if (String(req.headers['service-worker'] ?? '').toLowerCase() === 'script') {
+      const reason = 'service worker registration is not allowed';
+      this.record({ kind: 'http', host, port, allowed: false, reason });
+      res.writeHead(403, { 'content-type': 'text/plain', 'x-abr-blocked': encodeURIComponent(reason) });
+      res.end(`Blocked by ABR network policy: ${reason}\n`);
+      return;
+    }
     const d = await this.policy().checkDestination(host, port, ['http:']);
     if (!d.allowed || !d.addresses?.length) {
       this.record({ kind: 'http', host, port, allowed: false, reason: d.reason });

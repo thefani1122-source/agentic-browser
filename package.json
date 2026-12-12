@@ -10,7 +10,8 @@
     "testapp": "tsx testapp/server.ts",
     "test:unit": "node --import tsx --test tests/unit/*.test.ts",
     "test:integration": "node --import tsx --test --test-concurrency=1 --test-timeout=120000 tests/integration/*.test.ts",
-    "test": "npm run test:unit && npm run test:integration"
+    "test": "npm run test:unit && npm run test:integration && npm run test:security",
+    "test:security": "node --import tsx --test --test-concurrency=1 --test-timeout=300000 tests/security/*.test.ts"
   },
   "license": "UNLICENSED",
   "dependencies": {

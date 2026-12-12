@@ -529,7 +529,10 @@ export async function navigate(session: Session, input: { url?: string; op?: 'go
     if (op === 'goto') {
       if (!input.url) return done('failed', { code: 'INVALID_INPUT', message: 'url is required' });
       const d = await session.policy.origin.check(input.url, 'navigation');
-      if (!d.allowed) return done('blocked_by_policy', { code: 'ORIGIN_NOT_ALLOWED', message: d.reason, hint: `Allowed origins: ${session.policy.config.allowed_origins.join(', ')}` });
+      if (!d.allowed) {
+        session.timeline.append('policy_block', { url: session.redactor.url(input.url), kind: 'navigation', layer: 'navigation_precheck', reason: d.reason }, { tab_id: tab.id, action_id });
+        return done('blocked_by_policy', { code: 'ORIGIN_NOT_ALLOWED', message: d.reason, hint: `Allowed origins: ${session.policy.config.allowed_origins.join(', ')}` });
+      }
     }
     const startSeq = session.timeline.seq;
     session.currentActionId = action_id;

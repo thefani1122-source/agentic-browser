@@ -131,6 +131,32 @@ export interface SessionCreateOptions {
 }
 
 const MAX_RECORDS = 3000;
+
+/**
+ * Test hook (ABR_ENABLE_TEST_HOOKS=1 and ABR_TEST_DISABLE_BROWSER_GUARDS=1 only): switch off the
+ * browser-level network guards (route interception, CDP redirect guard, navigation post-check,
+ * service-worker init script) so
+ * the adversarial suite can prove the egress proxy blocks on its own. Never set in production;
+ * the production profile refuses to start with test hooks enabled.
+ */
+/**
+ * Refuses service worker registration in every frame and realm. Playwright's serviceWorkers:
+ * 'block' only replaces navigator.serviceWorker.register on the instance, which page script can
+ * bypass with ServiceWorkerContainer.prototype.register.call(...) (found by the adversarial suite).
+ * This replaces the prototype method with a non-configurable, non-writable one that rejects.
+ * It is one layer: the route layer and the egress proxy also refuse "Service-Worker: script" fetches.
+ */
+const NO_SERVICE_WORKER_INIT = `(() => {
+  const C = globalThis.ServiceWorkerContainer;
+  if (!C || !C.prototype) return;
+  const refuse = function register() { return Promise.reject(new DOMException('Service worker registration is disabled by the browser runtime policy', 'SecurityError')); };
+  try { Object.defineProperty(C.prototype, 'register', { value: refuse, writable: false, configurable: false, enumerable: true }); } catch {}
+  try { if (navigator.serviceWorker && Object.prototype.hasOwnProperty.call(navigator.serviceWorker, 'register')) delete navigator.serviceWorker.register; } catch {}
+})();`;
+
+function browserGuardsDisabled(): boolean {
+  return process.env.ABR_ENABLE_TEST_HOOKS === '1' && process.env.ABR_TEST_DISABLE_BROWSER_GUARDS === '1';
+}
 const BODY_CAPTURE_LIMIT = 64 * 1024;
 const TEXTUAL = /json|text|xml|javascript|x-www-form-urlencoded|graphql/i;
 
@@ -256,6 +282,7 @@ export class Session {
     };
     const ctx = await this.provider.createContext(this.browser, this.contextOptions);
     this.context = ctx.context;
+    if (!browserGuardsDisabled()) await this.context.addInitScript({ content: NO_SERVICE_WORKER_INIT });
     await this.context.addInitScript({ content: VITALS_INIT });
     await this.context.route('**/*', (route) => this.onRoute(route));
     await this.context.routeWebSocket(/.*/, (ws) => this.onWebSocket(ws));
@@ -468,7 +495,7 @@ export class Session {
             this.pushConsole({ tab_id: tab.id, source: 'browser_log', level: e.level, text: `[${e.source}] ${this.redactor.text(truncate(e.text, 2000))}`, location: e.url ? this.redactor.url(e.url) : undefined });
           },
           // Playwright's route handler never sees redirect hops; the CDP Fetch interceptor does.
-          redirectGuard: (url, resourceType) => this.policy.origin.check(url, resourceType === 'Document' ? 'navigation' : 'subresource'),
+          redirectGuard: async (url, resourceType) => (browserGuardsDisabled() ? { allowed: true, reason: 'test hook: browser guards disabled' } : this.policy.origin.check(url, resourceType === 'Document' ? 'navigation' : 'subresource')),
           onRedirectBlocked: (url, reason) => {
             this.redirectBlocks.set(url, `redirect to ${this.redactor.url(url)} blocked: ${reason}`);
             if (this.redirectBlocks.size > 200) this.redirectBlocks.delete(this.redirectBlocks.keys().next().value!);
@@ -542,7 +569,7 @@ export class Session {
         tab.revision++;
         this.timeline.append('navigation', { url: this.redactor.url(frame.url()) }, { tab_id: tab.id, action_id: this.currentActionId });
         // chrome-error:// is the browser's own page for a failed/blocked navigation: nothing loaded.
-        const d = frame.url().startsWith('chrome-error://') ? undefined : this.policy.origin.checkSync(frame.url(), 'navigation');
+        const d = frame.url().startsWith('chrome-error://') || browserGuardsDisabled() ? undefined : this.policy.origin.checkSync(frame.url(), 'navigation');
         if (d && !d.allowed) {
           this.timeline.append('policy_violation', { url: this.redactor.url(frame.url()), reason: d.reason, response: 'navigated to about:blank' }, { tab_id: tab.id });
           tab.correction = page
@@ -572,10 +599,17 @@ export class Session {
 
   private async onRoute(route: Route): Promise<void> {
     const req = route.request();
+    if (browserGuardsDisabled()) {
+      await route.fallback().catch(() => undefined);
+      return;
+    }
     const kind = req.isNavigationRequest() ? 'navigation' : 'subresource';
     let decision;
     try {
-      decision = await this.policy.origin.check(req.url(), kind);
+      decision =
+        String((await req.allHeaders().catch(() => req.headers()))['service-worker'] ?? '').toLowerCase() === 'script'
+          ? { allowed: false, reason: 'service worker registration is not allowed' }
+          : await this.policy.origin.check(req.url(), kind);
     } catch (e) {
       decision = { allowed: false, reason: `policy check failed: ${(e as Error).message}` };
     }
@@ -590,6 +624,10 @@ export class Session {
 
   private onWebSocket(ws: WebSocketRoute): void {
     const url = ws.url();
+    if (browserGuardsDisabled()) {
+      ws.connectToServer();
+      return;
+    }
     void this.policy.origin.check(url, 'subresource').then((d) => {
       if (!d.allowed) {
         this.timeline.append('policy_block', { url: this.redactor.url(url), kind: 'websocket', reason: d.reason });
