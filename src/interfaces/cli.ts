@@ -44,6 +44,8 @@ Server options
                             agent actions until a human approves), "strict" (also outside actions), "off" (labels only)
   --test-origin ORIGIN      origin whose data is disposable test data (repeatable)
   --allow-command NAME=CMD  register a test command connector, e.g. unit="npm test" (repeatable)
+  --command-config FILE     JSON map of command name to {cmd, args, cwd, env, inherit_env, run_as, limits,
+                            timeout_ms}. Commands start from an empty environment; only inherit_env passes through.
   --allow-cdp-connect       allow sessions to attach to an existing CDP endpoint (off by default)
   --allow-sensitive-data    allow sessions to request unredacted values (off by default)
   --max-sessions N          concurrent session limit (default 8)
@@ -69,6 +71,7 @@ const { values: opt, positionals } = parseArgs({
     'write-guard': { type: 'string' },
     'test-origin': { type: 'string', multiple: true },
     'allow-command': { type: 'string', multiple: true },
+    'command-config': { type: 'string' },
     'allow-cdp-connect': { type: 'boolean' },
     'allow-sensitive-data': { type: 'boolean' },
     'max-sessions': { type: 'string' },
@@ -89,6 +92,12 @@ function serverConfig(): ServerConfig {
     if (i <= 0) fail(`--allow-command expects NAME=COMMAND, got "${c}"`);
     const parts = c.slice(i + 1).trim().split(/\s+/);
     commands[c.slice(0, i)] = { cmd: parts[0], args: parts.slice(1), cwd: process.cwd() };
+  }
+  if (opt['command-config']) {
+    // {"unit": {"cmd": "npm", "args": ["test"], "cwd": "/srv/app", "inherit_env": ["NODE_ENV"],
+    //           "env": {"API_URL": "http://localhost:3000"}, "run_as": "abr-runner", "limits": {"cpu_s": 300}}}
+    const file = JSON.parse(readFileSync(resolve(String(opt['command-config'])), 'utf8')) as ServerConfig['commands'];
+    for (const [name, spec] of Object.entries(file)) commands[name] = { ...spec, args: spec.args ?? [] };
   }
   // Origins named on the command line come from the operator. Private ones become private grants.
   const defaults = opt['allowed-origin'] ?? DEFAULT_SERVER_CONFIG.default_allowed_origins;

@@ -222,6 +222,8 @@ export class Session {
   actionGuard?: ActionGuard;
   /** Writes blocked outside any action (strict mode), most recent last. */
   readonly unattributedWrites: HeldWrite[] = [];
+  /** Commands running for this session; aborted (process group killed) when the session ends. */
+  readonly runningCommands = new Set<AbortController>();
   inflight = 0;
   traceState = { playwright: false, performance: false };
   closedReason?: string;
@@ -395,6 +397,7 @@ export class Session {
     this.state = reason;
     this.closedReason = reason;
     this.approvals.expireSession(this.id);
+    for (const ac of this.runningCommands) ac.abort();
     this.timeline.append('session_closed', { reason, actions: this.actionsCount, artifacts: this.artifacts.list().length });
     try {
       if (this.browser?.launched) await this.provider.closeBrowser(this.browser);

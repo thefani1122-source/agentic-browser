@@ -7,6 +7,7 @@ import { computeEffective, parseOriginEntry, ServerResolver, SystemResolver, val
 import { PlaywrightProvider } from '../provider/playwright.js';
 import type { BrowserProvider, EngineName } from '../provider/types.js';
 import { logger } from '../util/log.js';
+import type { CommandSpec } from '../integrations/command-runner.js';
 import { Session, type SessionCreateOptions, type WriteGuardMode } from './session.js';
 
 /** Operator-controlled server configuration. Agents can request less, never more. */
@@ -39,7 +40,8 @@ export interface ServerConfig {
   chromium_sandbox: boolean;
   /** Behavioural write guard for writes to non-test origins (see WriteGuardMode). Operator-only. */
   write_guard: WriteGuardMode;
-  commands: Record<string, { cmd: string; args: string[]; cwd?: string; timeout_ms?: number }>;
+  /** Operator-allow-listed commands (see CommandSpec: env allow-list, limits, run_as). */
+  commands: Record<string, CommandSpec>;
 }
 
 export const DEFAULT_SERVER_CONFIG: ServerConfig = {
