@@ -9,6 +9,7 @@ import { PERMISSION_LEVELS, type PermissionLevel } from '../contracts/types.js';
 import { assertTransportSafe, createHttpServer, listen, loadOrCreateTokens, type HttpOptions } from './http.js';
 import { runMcpStdio } from './mcp.js';
 import { AbrClient } from '../sdk/client.js';
+import { productionFailures, staticChecks, verifyChromiumSandbox } from '../isolation/probe.js';
 import { probeEngines } from '../provider/playwright.js';
 import { parseOriginEntry } from '../policy/network.js';
 
@@ -19,6 +20,7 @@ Server commands
   abr mcp     [--console-port N] [server options]                  MCP over stdio (optionally + operator console)
   abr testapp [--port 4300] [--other-port 4301]                    controlled test application
   abr doctor                                                       check which browser engines can launch
+  abr doctor --isolation [server flags]                            verify OS isolation (sandbox, uid, limits, keys)
 
 Client commands (talk to a running 'abr serve'; --url/ABR_URL, --token/ABR_TOKEN)
   abr tools                         list tools with JSON schemas
@@ -40,6 +42,7 @@ Server options
   --no-operator-grants      refuse runtime task grants (POST /v1/grants)
   --dns-server IP[:PORT]    resolve with these DNS servers instead of the system resolver (repeatable)
   --chromium-sandbox        keep Chromium's OS sandbox on (needs a non-root user; required by --profile production)
+  --profile production      refuse to start unless every required isolation check passes (abr doctor --isolation)
   --write-guard <mode>      writes (POST/PUT/PATCH/DELETE) to non-test origins: "actions" (default: held during
                             agent actions until a human approves), "strict" (also outside actions), "off" (labels only)
   --test-origin ORIGIN      origin whose data is disposable test data (repeatable)
@@ -77,6 +80,8 @@ const { values: opt, positionals } = parseArgs({
     'tls-cert': { type: 'string' },
     'tls-key': { type: 'string' },
     'behind-tls-proxy': { type: 'boolean' },
+    profile: { type: 'string' },
+    isolation: { type: 'boolean' },
     'allow-cdp-connect': { type: 'boolean' },
     'allow-sensitive-data': { type: 'boolean' },
     'max-sessions': { type: 'string' },
@@ -185,6 +190,18 @@ async function main(): Promise<void> {
       } catch (e) {
         fail((e as Error).message);
       }
+      if ((opt.profile ?? 'development') === 'production') {
+        // Refuse to start unless every isolation requirement is verified, not assumed.
+        const checks = [...staticChecks(cfg, { host, tls: !!httpOpts.tls, behind_tls_proxy: !!httpOpts.behindTlsProxy }), await verifyChromiumSandbox()];
+        const failed = productionFailures(checks);
+        if (failed.length) {
+          await service.shutdown();
+          fail(`--profile production: ${failed.length} required isolation check(s) did not pass:\n` + failed.map((c) => `  ${c.status} ${c.id}: ${c.evidence}${c.remedy ? `\n      fix: ${c.remedy}` : ''}`).join('\n'));
+        }
+        process.stderr.write(`production profile: ${checks.filter((c) => c.status === 'PASS').length}/${checks.length} isolation checks passed (all required ones)\n`);
+      } else if (opt.profile !== undefined && opt.profile !== 'development') {
+        fail('--profile must be "development" or "production"');
+      }
       const server = createHttpServer(service, tokens, httpOpts);
       const port = await listen(server, Number(opt.port ?? 8787), host);
       const scheme = httpOpts.tls ? 'https' : 'http';
@@ -220,6 +237,14 @@ async function main(): Promise<void> {
       return;
     }
     case 'doctor': {
+      if (opt.isolation) {
+        const cfg = serverConfig();
+        const checks = [...staticChecks(cfg), await verifyChromiumSandbox()];
+        const failed = productionFailures(checks);
+        out({ isolation: checks, production_ready: failed.length === 0, failing_required: failed.map((c) => c.id) });
+        if (failed.length) process.exitCode = 1;
+        return;
+      }
       const engines = await probeEngines();
       out({ node: process.version, platform: process.platform, engines });
       if (!Object.values(engines).some((e) => e.available)) process.exitCode = 1;

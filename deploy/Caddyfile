@@ -1,0 +1,5 @@
+abr.example.com {
+	reverse_proxy abr:8787 {
+		header_up X-Forwarded-Proto https
+	}
+}
