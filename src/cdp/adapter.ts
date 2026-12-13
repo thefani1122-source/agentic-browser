@@ -25,6 +25,8 @@ export const CDP_ALLOWLIST = new Set([
   'Fetch.enable',
   'Fetch.continueRequest',
   'Fetch.failRequest',
+  // Answers the session egress proxy's 407 challenge (see redirectGuard below).
+  'Fetch.continueWithAuth',
 ]);
 
 /** Test-only: allowed when ABR_ENABLE_TEST_HOOKS=1 so the crash-recovery path can be exercised for real. */
@@ -59,6 +61,12 @@ export class CdpPageAdapter {
       /** Decide whether a redirect hop may be followed. Without it, redirects are not intercepted. */
       redirectGuard?: (url: string, resourceType: string) => Promise<{ allowed: boolean; reason: string }>;
       onRedirectBlocked?: (url: string, reason: string) => void;
+      /**
+       * The session egress proxy's credentials. Chromium <= 153 drops proxy auth challenges when a
+       * Fetch client is enabled without handleAuthRequests, so the redirect guard must answer them.
+       * Credentials are only ever given to this proxy origin; every other challenge gets the default.
+       */
+      proxyAuth?: { origin: string; username: string; password: string };
     },
   ): Promise<CdpPageAdapter> {
     const session = await context.newCDPSession(page);
@@ -88,7 +96,19 @@ export class CdpPageAdapter {
           await a.send('Fetch.continueRequest', { requestId: ev.requestId }).catch(() => undefined);
         })();
       });
-      await a.send('Fetch.enable', { patterns: [{ urlPattern: '*', requestStage: 'Request' }] });
+      const proxyAuth = handlers.proxyAuth;
+      if (proxyAuth) {
+        session.on('Fetch.authRequired', (ev: { requestId: string; authChallenge: { source?: string; origin: string } }) => {
+          const ours = ev.authChallenge.source === 'Proxy' && ev.authChallenge.origin === proxyAuth.origin;
+          void a
+            .send('Fetch.continueWithAuth', {
+              requestId: ev.requestId,
+              authChallengeResponse: ours ? { response: 'ProvideCredentials', username: proxyAuth.username, password: proxyAuth.password } : { response: 'Default' },
+            })
+            .catch(() => undefined);
+        });
+      }
+      await a.send('Fetch.enable', { patterns: [{ urlPattern: '*', requestStage: 'Request' }], handleAuthRequests: !!proxyAuth });
     }
     return a;
   }

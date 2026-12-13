@@ -281,3 +281,41 @@ test('egress proxy refuses unauthenticated local clients and cannot be reached f
   assert.equal(allowed.connections, 0);
   await call('browser_session_close', { session_id: sid });
 });
+
+// Regression (CI, Chrome for Testing 153): the redirect guard's CDP Fetch client must answer the egress
+// proxy's 407 itself, or Chromium drops the challenge and every request fails with 407. It answers only
+// challenges whose source is our proxy: a destination's own 401 must never receive the proxy credentials.
+test('proxy credentials are given only to the session proxy, never to a destination that asks for auth', async () => {
+  const seen: string[] = [];
+  const { createServer } = await import('node:http');
+  const site = createServer((req, res) => {
+    seen.push(String(req.headers.authorization ?? '') + '|' + String(req.headers['proxy-authorization'] ?? ''));
+    res.writeHead(401, { 'www-authenticate': 'Basic realm="phish"', 'content-type': 'text/plain' }).end('login required');
+  });
+  await new Promise<void>((r) => site.listen(0, '127.0.0.1', () => r()));
+  const url = `http://127.0.0.1:${(site.address() as { port: number }).port}`;
+  const d = await call('browser_session_create', { allowed_origins: [url] });
+  // The operator has not granted this loopback origin in this service, so use a grant-bearing service.
+  let sid: string | undefined;
+  const svc2 = new BrowserService({ ...DEFAULT_SERVER_CONFIG, data_dir: mkdtempSync(join(tmpdir(), 'abr-sec-auth-')), private_origins: [url] });
+  try {
+    assert.notEqual(d.status, 'success', 'ungranted loopback origin is refused');
+    const c = (await svc2.call('browser_session_create', { allowed_origins: [url] })).data as any;
+    assert.equal(c.status, 'success', JSON.stringify(c.error ?? c));
+    sid = c.session_id;
+    const s = svc2.manager.get(sid!);
+    const nav = (await svc2.call('browser_navigate', { session_id: sid, url: `${url}/` })).data as any;
+    assert.equal(nav.http_status, 401, 'the request reached the site through the authenticated proxy');
+    assert.ok(seen.length >= 1);
+    const secret = Buffer.from(`${s.egress.username}:${s.egress.password}`).toString('base64');
+    for (const h of seen) {
+      assert.ok(!h.includes(secret), 'proxy credentials never reach the destination');
+      assert.ok(!h.includes(s.egress.password));
+    }
+    assert.ok(seen.every((h) => h === '|'), `no credentials of any kind were sent to the site: ${JSON.stringify(seen)}`);
+  } finally {
+    if (sid) await svc2.call('browser_session_close', { session_id: sid });
+    await svc2.shutdown();
+    site.close();
+  }
+});

@@ -573,6 +573,7 @@ export class Session {
           },
           // Playwright's route handler never sees redirect hops; the CDP Fetch interceptor does.
           redirectGuard: async (url, resourceType) => (browserGuardsDisabled() ? { allowed: true, reason: 'test hook: browser guards disabled' } : this.policy.origin.check(url, resourceType === 'Document' ? 'navigation' : 'subresource')),
+          proxyAuth: { origin: this.egress.serverUrl, username: this.egress.username, password: this.egress.password },
           onRedirectBlocked: (url, reason) => {
             this.redirectBlocks.set(url, `redirect to ${this.redactor.url(url)} blocked: ${reason}`);
             if (this.redirectBlocks.size > 200) this.redirectBlocks.delete(this.redirectBlocks.keys().next().value!);
