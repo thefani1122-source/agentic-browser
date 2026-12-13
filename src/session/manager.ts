@@ -128,6 +128,7 @@ export class SessionManager {
     }
     const requested = req.permission_level ?? DEFAULT_POLICY.level;
     const { level, capped } = capLevel(requested, this.config.max_level);
+    if (req.engine && req.engine !== 'chromium') warnings.push(`engine "${req.engine}": the network-security suite has not been verified on this engine (capabilities.verification); prefer chromium for untrusted sites`);
     if (capped) warnings.push(`permission_level "${requested}" exceeds the server ceiling; capped to "${level}"`);
     let sensitive = !!req.allow_sensitive_data;
     if (sensitive && !this.config.allow_sensitive_data) {

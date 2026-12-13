@@ -113,7 +113,21 @@ export class PlaywrightProvider implements BrowserProvider {
       for (const c of CDP_CAPABILITIES) unsupported.push({ capability: c, reason: `requires CDP; not available on ${handle.engine}` });
     }
     unsupported.push({ capability: 'webdriver_bidi', reason: 'adapter not implemented (future, see docs/architecture.md)' });
+    const verification: BrowserCapabilities['verification'] =
+      handle.engine === 'chromium'
+        ? {
+            security_suite: 'verified',
+            layers: ['egress_proxy', 'route_layer', 'cdp_redirect_guard', 'chromium_hardening_flags', 'service_worker_guard', 'write_guard'],
+            note: 'tests/security runs against Chromium: network boundary, redirects, workers, popups, WebSockets, service workers, write guard. See docs/capability-matrix.md.',
+          }
+        : {
+            security_suite: 'not_tested',
+            layers: ['egress_proxy', 'route_layer', 'service_worker_guard', 'write_guard'],
+            note: `The security suite has not been run on ${handle.engine}. The CDP redirect guard and Chromium hardening flags do not exist here; the egress proxy is the only layer that also covers DNS/WebRTC behaviour, and it is unverified on this engine.`,
+          };
+    if (handle.engine !== 'chromium') unsupported.push({ capability: 'cdp_redirect_guard', reason: 'needs CDP (Chromium only)' });
     return {
+      verification,
       engine: handle.engine,
       version: handle.version,
       provider: this.name,

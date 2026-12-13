@@ -49,7 +49,8 @@ Launch an isolated, ephemeral Chromium session (fresh browser process and contex
 | `task_id` |  | string — Your task identifier, for correlating evidence |
 | `label` |  | string |
 | `permission_level` |  | `observe` \| `interact` \| `test_mutation` \| `external_side_effects` — Default "interact". Server ceiling applies. |
-| `allowed_origins` |  | array — e.g. ["http://127.0.0.1:3000"]. "*" = any public origin. Private/loopback addresses must be listed explicitly. Default: server default (public web only). |
+| `allowed_origins` |  | array — Narrow the network scope, e.g. ["https://app.example.com"]. "*" = any public origin. Can only narrow what the operator allows: private/loopback origins work only if the operator granted them. Requests outside the server policy are rejected (POLICY_ESCALATION_DENIED). Default: the server defaults. |
+| `block_private_network` |  | boolean — Always true. Agents cannot turn private-network protection off; false is rejected. |
 | `side_effect_policy` |  | `test-data-only` \| `real-world` — "test-data-only" if every allowed origin is a test environment (delete of test records becomes a mutation instead of an external side effect). |
 | `start_url` |  | string |
 | `viewport` |  | object |
@@ -242,7 +243,7 @@ Example:
 
 **Screenshot** · _readOnlyHint, idempotentHint_
 
-Capture a viewport, full_page or element screenshot as an immutable artifact (password inputs masked; extra CSS masks optional). Returns artifact_id, sha256 and, by default, the image inline. A viewport screenshot_id is what coordinate actions must reference. Read-only. Safe to retry.
+Capture a viewport, full_page or element screenshot as an immutable artifact (password, payment-card, one-time-code and other sensitive fields masked; extra CSS masks optional). Returns artifact_id, sha256 and, by default, the image inline. A viewport screenshot_id is what coordinate actions must reference. Read-only. Safe to retry.
 
 | Parameter | Required | Description |
 |---|---|---|
@@ -664,7 +665,7 @@ Example:
 
 **External diagnostic integrations**
 
-op "list": which integrations are connected (test runner/commands, server logs, tracing, metrics, database, deployment) and what they may do. op "run": run an operator-allow-listed command by name (needs test_mutation) — the exit code becomes test_runner evidence usable for criteria. The browser cannot see backend internals by itself; unconnected layers are reported as such.
+op "list": which integrations are connected (commands, server-logs, tracing, metrics, database, deployment) and their operations. op "run": connector "commands" with command:<name> runs an operator-allow-listed command (needs test_mutation; the exit code becomes test_runner evidence). Other connectors take operation + params, and only operator-configured NAMES (never URLs, paths or credentials): server-logs search {source, trace_id?|current_session_trace?, contains?, level?, since?, limit?}; database query {name, params?} (read-only; adhoc {sql} only if the operator enabled it); tracing action_trace {action_id?} (the trace id the runtime propagated for that action) or get_trace {trace_id}; metrics scrape {target, metric?} or query {name}|{promql if enabled}; deployment health {target?}. Results are redacted, stored as integration evidence and are backend data, not page content. The browser cannot see backend internals by itself; unconnected layers report connected:false.
 
 | Parameter | Required | Description |
 |---|---|---|
@@ -672,6 +673,8 @@ op "list": which integrations are connected (test runner/commands, server logs, 
 | `op` | yes | `list` \| `run` |
 | `connector` |  | string |
 | `command` |  | string |
+| `operation` |  | string |
+| `params` |  | object |
 
 Example:
 
