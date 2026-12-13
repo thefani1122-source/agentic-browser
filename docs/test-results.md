@@ -44,7 +44,7 @@ run): 1/1.
 |---|---|---|
 | unit | 12 | 18 |
 | integration | 28 | 39 (+ `connectors` 6, `reliability` 5) |
-| security | — | 48 |
+| security | — | 49 (48 + the proxy-credential test added after the first CI run) |
 
 All tests that existed on `main` are kept and pass. The previous full run on this branch found one failure
 (adversarial 23 counted uploads shared across tests); the test was corrected to measure a per-test delta,
@@ -61,6 +61,22 @@ was the unprivileged-sandbox test, because the downloaded 153 build sat in a dir
 not read. That exposed a test that was too lenient: it treated any launch failure as "host forbids the
 sandbox" and skipped. It now skips only for a genuine sandbox refusal and fails otherwise. With the build
 moved to a readable path, `security/isolation` passed 4/4 on 153 (`Seccomp=2 NoNewPrivs=1`).
+
+### GitHub Actions (CI)
+
+Run 49126468318 on commit `6e7aa25` (ubuntu-24.04, Node 22, Chrome for Testing 153.0.8010.12,
+`npm ci` from the lockfile). Every step passed:
+
+```
+unit                        # tests 18  # pass 18  # fail 0  # skipped 0
+integration                 # tests 39  # pass 39  # fail 0  # skipped 0
+security (unprivileged)     # tests 49  # pass 48  # fail 0  # skipped 1   (run_as: needs root)
+security, commands as root  # tests 8   # pass 8   # fail 0  # skipped 0   (step fails on any skip)
+build, scripts/security-checks.sh (9/9 PASS), doctor --isolation: chromium_sandbox_verified PASS
+```
+
+The first CI run (commit `114dcd9`) failed: every browser request got HTTP 407 on Chrome 153 (H13 below).
+It was reproduced locally with the same build, fixed and regression-tested.
 
 ## v0.1 acceptance scenarios (existing tests, unchanged and still passing)
 
@@ -199,7 +215,6 @@ this load, not capacity on real websites.
 | Firefox, WebKit | NOT TESTED — binaries not installed and not downloadable here. Reported as `verification.security_suite: not_tested`, without the CDP redirect guard. See [capability-matrix.md](capability-matrix.md) |
 | systemd unit, Docker image/compose | Syntax-checked only (`systemd-analyze verify`); not run under systemd or Docker here |
 | Allow-listed commands under `--profile production` | Blocked by design: needs a separate runner service (not built). See [deployment.md](deployment.md#10-known-deployment-blockers-and-limitations) |
-| CI workflow | Written; first run happens when the branch is pushed (status reported in the PR) |
 | Attaching to an existing browser (`connect_endpoint`, `--allow-cdp-connect`) | Implemented, NOT TESTED |
 | Headed mode (`--headed`) | NOT TESTED (no display here) |
 | Real public websites | NOT TESTED — no internet here; heavy sites, bot protection, CAPTCHAs unknown |
