@@ -4,6 +4,7 @@ import { resolve } from 'node:path';
 import { readFileSync } from 'node:fs';
 import { BrowserService } from '../service/service.js';
 import { DEFAULT_SERVER_CONFIG, type ServerConfig } from '../session/manager.js';
+import type { WriteGuardMode } from '../session/session.js';
 import { PERMISSION_LEVELS, type PermissionLevel } from '../contracts/types.js';
 import { createHttpServer, listen, loadOrCreateTokens } from './http.js';
 import { runMcpStdio } from './mcp.js';
@@ -39,6 +40,8 @@ Server options
   --no-operator-grants      refuse runtime task grants (POST /v1/grants)
   --dns-server IP[:PORT]    resolve with these DNS servers instead of the system resolver (repeatable)
   --chromium-sandbox        keep Chromium's OS sandbox on (needs a non-root user; required by --profile production)
+  --write-guard <mode>      writes (POST/PUT/PATCH/DELETE) to non-test origins: "actions" (default: held during
+                            agent actions until a human approves), "strict" (also outside actions), "off" (labels only)
   --test-origin ORIGIN      origin whose data is disposable test data (repeatable)
   --allow-command NAME=CMD  register a test command connector, e.g. unit="npm test" (repeatable)
   --allow-cdp-connect       allow sessions to attach to an existing CDP endpoint (off by default)
@@ -63,6 +66,7 @@ const { values: opt, positionals } = parseArgs({
     'no-operator-grants': { type: 'boolean' },
     'dns-server': { type: 'string', multiple: true },
     'chromium-sandbox': { type: 'boolean' },
+    'write-guard': { type: 'string' },
     'test-origin': { type: 'string', multiple: true },
     'allow-command': { type: 'string', multiple: true },
     'allow-cdp-connect': { type: 'boolean' },
@@ -106,6 +110,7 @@ function serverConfig(): ServerConfig {
     allow_operator_grants: !opt['no-operator-grants'],
     dns_servers: opt['dns-server'],
     chromium_sandbox: !!opt['chromium-sandbox'],
+    write_guard: parseWriteGuard(opt['write-guard'] as string | undefined),
     default_allowed_origins: defaults,
     test_origins: opt['test-origin'] ?? [],
     commands,
@@ -230,3 +235,9 @@ main().catch((e: Error) => {
   process.stderr.write(`abr: ${e.message}\n`);
   process.exit(1);
 });
+
+function parseWriteGuard(v: string | undefined): WriteGuardMode {
+  if (v === undefined) return 'actions';
+  if (v === 'actions' || v === 'strict' || v === 'off') return v;
+  throw new Error(`--write-guard must be actions, strict or off (got "${v}")`);
+}

@@ -7,7 +7,7 @@ import { computeEffective, parseOriginEntry, ServerResolver, SystemResolver, val
 import { PlaywrightProvider } from '../provider/playwright.js';
 import type { BrowserProvider, EngineName } from '../provider/types.js';
 import { logger } from '../util/log.js';
-import { Session, type SessionCreateOptions } from './session.js';
+import { Session, type SessionCreateOptions, type WriteGuardMode } from './session.js';
 
 /** Operator-controlled server configuration. Agents can request less, never more. */
 export interface ServerConfig {
@@ -37,6 +37,8 @@ export interface ServerConfig {
   test_origins: string[];
   /** Launch Chromium with its OS sandbox (seccomp-bpf, namespaces). Requires a non-root server. */
   chromium_sandbox: boolean;
+  /** Behavioural write guard for writes to non-test origins (see WriteGuardMode). Operator-only. */
+  write_guard: WriteGuardMode;
   commands: Record<string, { cmd: string; args: string[]; cwd?: string; timeout_ms?: number }>;
 }
 
@@ -53,6 +55,7 @@ export const DEFAULT_SERVER_CONFIG: ServerConfig = {
   allow_operator_grants: true,
   default_allowed_origins: ['*'],
   chromium_sandbox: false,
+  write_guard: 'actions',
   test_origins: [],
   commands: {},
 };
@@ -175,6 +178,7 @@ export class SessionManager {
       connect_endpoint: req.connect_endpoint,
       network_layers: effective.layers,
       chromium_sandbox: this.config.chromium_sandbox,
+      write_guard: this.config.write_guard ?? 'actions',
       owner: req.owner,
     };
     const session = new Session(opts, this.config.data_dir, this.provider, this.approvals, this.resolver);

@@ -279,6 +279,47 @@ var api = {
       var fa = form.getAttribute('aria-label') || form.getAttribute('name') || '';
       if (fa) submitLabels.push(fa);
     }
+    // Behaviour facts for risk classification: what the form does and what surrounds the control.
+    var formInfo = {};
+    if (form) {
+      var fm = (el.getAttribute && el.getAttribute('formmethod')) || form.getAttribute('method') || 'get';
+      var fact = (el.getAttribute && el.getAttribute('formaction')) || form.getAttribute('action') || location.href;
+      var abs = '';
+      try { abs = new URL(fact, location.href).href; } catch (e) { abs = ''; }
+      var fo = '';
+      try { fo = new URL(abs).origin; } catch (e) { fo = ''; }
+      formInfo = {
+        formMethod: String(fm).toLowerCase(),
+        formAction: abs,
+        formCrossOrigin: !!fo && fo !== location.origin,
+        formHasPassword: !!form.querySelector('input[type=password]'),
+        formFieldNames: Array.prototype.slice.call(form.querySelectorAll('input,select,textarea'), 0, 30).map(function (f) { return (f.getAttribute('name') || f.getAttribute('id') || '').slice(0, 40); }).filter(Boolean)
+      };
+    }
+    var ctx = [];
+    var pushCtx = function (t) { t = clip(String(t || '').replace(/\s+/g, ' ').trim(), 200); if (t && ctx.indexOf(t) < 0) ctx.push(t); };
+    var byIds = function (ids) { return String(ids || '').split(/\s+/).map(function (i) { var n = i && document.getElementById(i); return n ? n.textContent : ''; }).join(' '); };
+    pushCtx(byIds(el.getAttribute && el.getAttribute('aria-describedby')));
+    var dlg = el.closest && el.closest('dialog,[role=dialog],[role=alertdialog]');
+    if (dlg) {
+      pushCtx(dlg.getAttribute('aria-label'));
+      pushCtx(byIds(dlg.getAttribute('aria-labelledby')));
+      pushCtx(byIds(dlg.getAttribute('aria-describedby')));
+      var dh = dlg.querySelector('h1,h2,h3,h4,[role=heading]');
+      if (dh) pushCtx(dh.textContent);
+      var dp = dlg.querySelector('p');
+      if (dp) pushCtx(dp.textContent);
+    }
+    if (form) {
+      pushCtx(form.getAttribute('aria-label'));
+      var lg = form.querySelector('legend,h1,h2,h3,h4');
+      if (lg) pushCtx(lg.textContent);
+    }
+    var anc = el.parentElement;
+    for (var depth = 0; anc && depth < 5 && ctx.length < 6; depth++, anc = anc.parentElement) {
+      var hh = anc.querySelector(':scope > h1, :scope > h2, :scope > h3, :scope > h4, :scope > legend, :scope > header h1, :scope > header h2, :scope > header h3');
+      if (hh) { pushCtx(hh.textContent); break; }
+    }
     var st = getComputedStyle(el);
     var out = {
       tag: tag, role: role, name: nameOf(el), type: type, text: clip(textOf(el), 300),
@@ -289,6 +330,11 @@ var api = {
       checked: el.checked !== undefined ? !!el.checked : undefined,
       inForm: !!form, formSubmitLabels: submitLabels,
       href: el.getAttribute('href') || undefined,
+      linkTarget: tag === 'a' ? (el.getAttribute('target') || undefined) : undefined,
+      download: tag === 'a' && el.hasAttribute('download') ? true : undefined,
+      formMethod: formInfo.formMethod, formAction: formInfo.formAction, formCrossOrigin: formInfo.formCrossOrigin,
+      formHasPassword: formInfo.formHasPassword, formFieldNames: formInfo.formFieldNames,
+      context: ctx,
       rect: { x: Math.round(rect.left), y: Math.round(rect.top), width: Math.round(rect.width), height: Math.round(rect.height) },
       in_shadow_dom: el.getRootNode() !== document,
       obscured_by: obscuredBy(el, rect) || undefined

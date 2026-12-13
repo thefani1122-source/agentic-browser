@@ -16,8 +16,9 @@ import { Timeline } from '../evidence/timeline.js';
 import { VITALS_INIT, pageFn } from '../observation/inpage.js';
 import type { ApprovalManager } from '../policy/approvals.js';
 import { EgressProxy } from '../network/egress-proxy.js';
-import type { HostResolver } from '../policy/network.js';
-import { SessionPolicy, type SessionPolicyConfig } from '../policy/policy.js';
+import { canonicalOrigin, type HostResolver } from '../policy/network.js';
+import { SessionPolicy, type RiskClass, type SessionPolicyConfig } from '../policy/policy.js';
+import { classifyRisk, riskRank } from '../policy/risk.js';
 import { Redactor, type RedactionOptions } from '../policy/redact.js';
 import type { BrowserHandle, BrowserProvider, EngineName } from '../provider/types.js';
 import { newId, nowIso, shortId, sleep, truncate } from '../util/ids.js';
@@ -126,11 +127,44 @@ export interface SessionCreateOptions {
   /** How the effective network policy was derived (server / task grant / request / effective). */
   network_layers?: unknown;
   chromium_sandbox?: boolean;
+  /** Behavioural write guard (server config, never agent-controlled). See WriteGuardMode. */
+  write_guard?: WriteGuardMode;
   /** Principal that created the session; other agent principals cannot see it. */
   owner?: string;
 }
 
 const MAX_RECORDS = 3000;
+
+/**
+ * Behavioural write guard (docs/security-model.md, "Side effects"). Labels can lie, so the runtime
+ * also watches what an action does: a request with a non-safe method (anything but GET, HEAD,
+ * OPTIONS) to an origin that is not an operator test origin is aborted in the browser before it
+ * leaves, unless the action carries a consumed human approval.
+ *  - "actions": writes made while an agent input action (and its settle window) is in progress.
+ *  - "strict":  also page-initiated writes outside any action (timers, background sync).
+ *  - "off":     label classification only (explicit operator opt-out; reported in the summary).
+ */
+export type WriteGuardMode = 'actions' | 'strict' | 'off';
+
+export interface HeldWrite {
+  method: string;
+  url: string;
+  resource_type: string;
+  reason: string;
+}
+
+/** Per-action guard state, set by the action engine around execution. */
+export interface ActionGuard {
+  action_id: string;
+  /** A human approval was consumed for this action: its writes and confirm dialogs may proceed. */
+  approved: boolean;
+  /** Risk already assessed for the action; a dialog only matters if it raises it. */
+  risk: RiskClass;
+  held: HeldWrite[];
+  refusedDialog?: { message: string; risk: RiskClass; reasons: string[] };
+}
+
+const SAFE_METHODS = new Set(['GET', 'HEAD', 'OPTIONS']);
 
 /**
  * Test hook (ABR_ENABLE_TEST_HOOKS=1 and ABR_TEST_DISABLE_BROWSER_GUARDS=1 only): switch off the
@@ -184,6 +218,10 @@ export class Session {
   actionsCount = 0;
   observationsCount = 0;
   currentActionId?: string;
+  /** Set by the action engine while an input action executes and settles. */
+  actionGuard?: ActionGuard;
+  /** Writes blocked outside any action (strict mode), most recent last. */
+  readonly unattributedWrites: HeldWrite[] = [];
   inflight = 0;
   traceState = { playwright: false, performance: false };
   closedReason?: string;
@@ -619,7 +657,52 @@ export class Session {
       await route.abort('blockedbyclient').catch(() => undefined);
       return;
     }
+    const held = this.writeGuardCheck(req.method(), req.url(), req.resourceType());
+    if (held) {
+      this.blockedRequests.set(req, held.reason);
+      // A held form POST is a navigation: aborting it would leave the frame on an error page and
+      // lose the form. A synthetic 204 answers it in the browser (a 204 never replaces the current
+      // document), so the page stays as it was and nothing reaches the server.
+      if (req.isNavigationRequest()) await route.fulfill({ status: 204, headers: { 'x-abr-write-held': '1' }, body: '' }).catch(() => route.abort('blockedbyclient').catch(() => undefined));
+      else await route.abort('blockedbyclient').catch(() => undefined);
+      return;
+    }
     await route.fallback().catch(() => undefined);
+  }
+
+  get writeGuardMode(): WriteGuardMode {
+    return this.opts.write_guard ?? 'actions';
+  }
+
+  /**
+   * Decide whether a request is a write that must be held. Returns the held record (already logged)
+   * or undefined to let it through. Writes to operator test origins are never held here: there the
+   * label classification and the permission level govern, as before.
+   */
+  writeGuardCheck(method: string, url: string, resourceType: string): HeldWrite | undefined {
+    const mode = this.writeGuardMode;
+    if (mode === 'off') return undefined;
+    const m = method.toUpperCase();
+    if (SAFE_METHODS.has(m)) return undefined;
+    if (this.policy.isTestOrigin(url)) return undefined;
+    const g = this.actionGuard;
+    if (g?.approved) return undefined;
+    if (!g && mode !== 'strict') return undefined;
+    const rec: HeldWrite = {
+      method: m,
+      url: this.redactor.url(url),
+      resource_type: resourceType,
+      reason: g
+        ? `${m} to ${canonicalOrigin(url) ?? 'unknown origin'} during an agent action without human approval (not an operator test origin)`
+        : `${m} to ${canonicalOrigin(url) ?? 'unknown origin'} outside any approved action (write_guard "strict")`,
+    };
+    if (g) g.held.push(rec);
+    else {
+      this.unattributedWrites.push(rec);
+      if (this.unattributedWrites.length > 200) this.unattributedWrites.splice(0, 50);
+    }
+    this.timeline.append('write_blocked', { ...rec, layer: 'write_guard' }, { action_id: g?.action_id });
+    return rec;
   }
 
   private onWebSocket(ws: WebSocketRoute): void {
@@ -742,6 +825,20 @@ export class Session {
     if (armed) {
       accept = armed.accept;
       by = 'armed by agent';
+      // Accepting a confirm/prompt is the real side effect when a generic button ("OK") opens it.
+      // Classify the dialog's own text; if it raises the action's risk beyond what the session
+      // allows, or to "external" without a consumed approval, decline instead.
+      const g = this.actionGuard;
+      if (accept && d.type() !== 'alert' && !g?.approved) {
+        const testScope = this.policy.config.side_effect_policy === 'test-data-only' && this.policy.isTestOrigin(tab.page.url());
+        const r = classifyRisk({ action: 'click', labels: [d.message()], side_effect_policy: testScope ? 'test-data-only' : 'real-world' });
+        const raises = riskRank(r.risk) > riskRank(g?.risk ?? 'interaction');
+        if (raises && (!this.policy.allows(r.risk) || r.risk === 'external')) {
+          accept = false;
+          by = `risk policy: dialog text classified "${r.risk}" (${r.reasons.join('; ')})`;
+          if (g) g.refusedDialog = { message: this.redactor.text(truncate(d.message(), 300)), risk: r.risk, reasons: r.reasons };
+        }
+      }
     } else {
       // Safe defaults: acknowledge alerts, decline confirms/prompts, allow leaving the page.
       accept = d.type() === 'alert' || d.type() === 'beforeunload';
@@ -880,6 +977,7 @@ export class Session {
       network_policy: this.opts.network_layers,
       egress: { enforced_by: 'per-session proxy', ...this.egress.stats },
       chromium_sandbox: !!this.opts.chromium_sandbox,
+      write_guard: { mode: this.writeGuardMode, unattributed_blocked: this.unattributedWrites.length },
       tabs,
       active_tab_id: this.activeTabId,
       counters: {
