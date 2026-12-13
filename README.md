@@ -9,22 +9,34 @@ agent framework can drive it.
 - **Hands**: click/dblclick/hover/fill/type/press/select/check/upload/scroll/drag/dialogs/tabs/popups,
   semantic targets first, coordinate actions bound to a fresh screenshot, refusal to guess on ambiguity,
   stale-reference detection, postconditions (`expect`) so success means the outcome was observed.
-- **Safety**: ephemeral isolated sessions, origin allow-list (incl. redirect hops and private networks),
-  permission levels, human approval for external side effects, secret redaction, task-scoped files,
-  budgets, pause/cancel, crash recovery.
+- **Safety** (enforced by the runtime, not by trusting the model): network policy fixed by the server
+  (server ∩ operator grant ∩ agent request) and enforced by a per-session egress proxy that checks every
+  DNS answer; a behavioural write guard; operator-only, action-bound approvals; secret redaction;
+  encrypted artifacts; commands with an empty environment; a production profile that verifies the
+  Chromium sandbox before it starts. See the [security model](docs/security-model.md).
+- **Backend evidence**: read-only connectors for logs, databases, traces, metrics and deployment health,
+  so reports can show what the backend did, not only what the page showed.
 - **Evidence**: immutable hashed artifacts, append-only timeline, assertions, acceptance criteria with
   PASS / FAIL / BLOCKED / NOT TESTED / INCONCLUSIVE, reports that say what was *not* verified.
 
 Docs: [architecture](docs/architecture.md) · [tool reference](docs/tool-reference.md) ·
-[security model](docs/security-model.md) · [test results & limitations](docs/test-results.md) ·
-[ADR 0001](docs/adr/0001-implementation-plan.md)
+[security model](docs/security-model.md) · [deployment guide](docs/deployment.md) ·
+[connectors](docs/connectors.md) · [capability matrix](docs/capability-matrix.md) ·
+[test results & limitations](docs/test-results.md) · ADRs:
+[0001](docs/adr/0001-implementation-plan.md) [0002 network](docs/adr/0002-network-boundary.md)
+[0003 side effects](docs/adr/0003-side-effect-control.md)
+[0004 production profile](docs/adr/0004-production-profile.md)
+[0005 connectors](docs/adr/0005-observability-connectors.md)
+
+**Status**: verified on Linux + Chromium only. Firefox and WebKit are not tested. See
+[known limitations](docs/test-results.md#not-tested--known-limitations) before deploying.
 
 ## Setup
 
-Requirements: Node 22+, Linux/macOS, and a Chromium for Playwright.
+Requirements: Node 22+, Linux (macOS untested), and a Chromium for Playwright.
 
 ```bash
-npm install
+npm ci
 ```
 
 ```bash
@@ -113,7 +125,11 @@ delete-like actions count as mutations only when every allowed origin is a decla
 (`--test-origin`, or localhost with `side_effect_policy: "test-data-only"`). `external_side_effects`
 (pay, buy, send, publish, delete account, transfer…) additionally requires a human approval per action,
 bound to that exact action and usable once. The server's `--max-level` (default `test_mutation`) caps
-what any agent may request. Agents have no tool to approve anything.
+what any agent may request. Agents have no tool to approve anything. Labels are not trusted: the write
+guard holds any non-GET request an action triggers toward a non-test origin unless the level allows it.
+
+Network access is the operator's decision. Agents may narrow the allowed origins but never widen them or
+reach private, loopback or metadata addresses that the operator has not granted (`--private-origin`).
 
 ## Tests
 
@@ -125,8 +141,18 @@ npm run test:unit
 npm run test:integration
 ```
 
-Unit tests cover pure logic; integration tests run 28 scenarios against real Chromium and the test app —
-no browser mocks. See [docs/test-results.md](docs/test-results.md) for the latest results.
+```bash
+npm run test:security
+```
+
+```bash
+scripts/security-checks.sh
+```
+
+`npm test` runs all three suites. Integration and security tests drive real Chromium against the test app
+(no browser mocks); security tests pass only when the prohibited destination's own server saw zero
+requests. CI (`.github/workflows/ci.yml`) runs the same on every push. Performance numbers come from
+`node --import tsx scripts/bench.ts`. See [docs/test-results.md](docs/test-results.md).
 
 ## Layout
 
@@ -135,7 +161,9 @@ src/contracts   shared types and statuses        src/policy     origin, risk, le
 src/provider    Playwright provider              src/cdp        allow-listed CDP adapter
 src/session     session lifecycle and manager    src/observation in-page library + observe modes
 src/actions     target resolution + action engine src/evidence  artifacts, timeline, assertions, reports
-src/integrations diagnostic connectors           src/service    tool registry (26 tools)
+src/integrations commands + observability connectors src/service  tool registry (26 tools)
+src/network     per-session egress proxy         src/isolation  isolation probe / production profile
 src/interfaces  MCP, REST/SSE, operator console, CLI          src/sdk  TypeScript client
-testapp/        controlled test application      tests/         unit + real-browser integration
+testapp/        controlled test application      tests/         unit, integration, security (real browser)
+deploy/         systemd unit, Dockerfile, compose, Caddyfile  scripts/ bench, security checks
 ```

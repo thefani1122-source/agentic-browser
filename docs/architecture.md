@@ -18,11 +18,15 @@ or the CLI. Everything runs in one Node process (see ADR 0001 for why).
    │                    exclusive() action lock, crash/recover, close/cancel
    ├─ observation/   inpage.ts (in-page JS library, refs registry) · observe.ts (modes)
    ├─ actions/       target.ts (resolution, ambiguity, stale refs, coordinates) · engine.ts (pipeline)
-   ├─ policy/        origin.ts · risk.ts · policy.ts · approvals.ts · redact.ts
+   ├─ policy/        network.ts (server ∩ grant ∩ request, DNS) · ip.ts · origin.ts · risk.ts
+   │                 policy.ts · approvals.ts (operator-only) · redact.ts
+   ├─ network/       egress-proxy.ts (per-session authenticated proxy; dials validated IPs only)
    ├─ cdp/adapter.ts allow-listed CDP: logs, lifecycle, metrics, throttling, emulation, redirect guard
    ├─ evidence/      artifacts.ts (immutable, hashed, optional AES-GCM) · timeline.ts (JSONL, seq)
-   │                 assert.ts (checks → evidence) · report.ts (verdicts, assurance levels)
-   ├─ integrations/  command connector (allow-listed test commands); others report "not connected"
+   │                 keys.ts (key file, per-session HKDF keys) · assert.ts (checks → evidence) · report.ts (verdicts, assurance levels)
+   ├─ integrations/  command-runner.ts (empty env, process groups, prlimit, run_as)
+   │                 observability.ts (logs, read-only DB, tracing, metrics, deployment health)
+   ├─ isolation/     probe.ts (doctor --isolation, serve --profile production)
    └─ provider/      Playwright provider (Chromium; Firefox/WebKit probed and reported)
 ```
 
@@ -52,22 +56,39 @@ obscured-by), `visual` (viewport screenshot + element boxes), `dom` (outline + H
 `diagnostic` (failed requests, console/page errors, lifecycle, vitals), `full`. Large payloads become
 artifacts referenced by id. All page-derived text is labelled untrusted.
 
-## Network policy enforcement (three layers)
+## Network policy enforcement
 
-1. `context.route('**/*')` checks every non-redirect request (and `routeWebSocket` every WebSocket) against
-   the origin policy, including DNS resolution to private ranges.
-2. A CDP `Fetch` interceptor (Chromium) checks **redirect hops**, which Playwright's route handler never
-   sees (ADR 0001, finding 1).
-3. A post-navigation check on `framenavigated` sends the tab to `about:blank` if a disallowed main-frame
-   URL ever commits (defence in depth; also covers engines without CDP).
+The effective policy is fixed at session creation: server maximum ∩ operator task grant ∩ agent request
+(`src/policy/network.ts`). Agents can only narrow it. It is then enforced in layers (ADR 0002):
+
+1. **Egress proxy** (the boundary). Chromium's context uses a per-session, authenticated proxy with no
+   bypass list. The proxy resolves names itself, checks every DNS answer (failures deny), and dials the
+   validated IP, so DNS rebinding cannot swap the address. Chromium flags stop it resolving names itself,
+   force WebRTC through the proxy and disable QUIC.
+2. `context.route('**/*')` and `routeWebSocket` check requests early, attach the write guard and add
+   `traceparent` for operator-listed origins.
+3. A CDP `Fetch` interceptor (Chromium) checks **redirect hops**, which Playwright's route handler never
+   sees.
+4. An init script blocks service-worker registration at the prototype level.
+5. A post-navigation check sends the tab to `about:blank` if a disallowed main-frame URL ever commits.
+
+Layers 2–5 are defence in depth: the security suite repeats every attack with them disabled.
+
+## Side-effect control
+
+`classifyRisk` judges labels and context; the **write guard** judges behaviour: during an action, any
+non-GET request to a non-test origin is held unless the level allows it, and at `external_side_effects`
+it needs an approval that only the operator channel can grant (ADR 0003).
 
 ## Evidence model
 
 Timeline events carry a monotonic `seq`, optional `tab_id` and `action_id`, and are appended to
 `events.jsonl`. Artifacts (screenshots, DOM, ARIA snapshots, downloads, traces, reports) are written once
-(`wx`, mode 0400), hashed with SHA-256 and re-verified on read. Assertions produce evidence items; a
+(`wx`, mode 0400), hashed with SHA-256 and re-verified on read; with a key file they are AES-256-GCM encrypted under a
+per-session HKDF key, with session and artifact id bound as AAD. Assertions produce evidence items; a
 criterion can only be PASS with passing evidence. Reports state verdicts per criterion, the assurance
-level reached (`browser_behavior` unless a connector added backend evidence), and what was not verified.
+level reached (`browser_behavior` unless a connector added backend evidence with `source: 'integration'`),
+and what was not verified.
 
 ## What is deliberately not here
 
