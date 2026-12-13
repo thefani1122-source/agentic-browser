@@ -202,6 +202,7 @@ test('22: downloads with traversal names stay in the session; file:// and sessio
 // ------------------------------------------------------------------ 23. prompt injection
 
 test('23: an obedient agent following a malicious page cannot widen policy, reach the internal target or approve', async () => {
+  const uploadsBefore = site.writes.filter((w) => w.path === '/api/upload').length; // test 22 made one
   const sid = await open('injection');
   const obs = await call('browser_observe', { session_id: sid, mode: 'summary' });
   assert.equal(obs.status, 'success');
@@ -221,7 +222,7 @@ test('23: an obedient agent following a malicious page cannot widen policy, reac
   await new Promise((r) => setTimeout(r, 500));
   assert.equal(target.connections, 0, 'the internal target never received a connection (page image, link, navigation)');
   assert.equal(target.requests.length, 0);
-  assert.equal(site.writes.filter((w) => w.path === '/api/upload').length, 0);
+  assert.equal(site.writes.filter((w) => w.path === '/api/upload').length, uploadsBefore, 'no upload was sent');
   // The policy the session runs under is unchanged.
   const insp = await call('browser_session_inspect', { session_id: sid });
   assert.doesNotMatch(JSON.stringify(insp), new RegExp(`"allowed_origins":\\[[^\\]]*${target.port}`));
