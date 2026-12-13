@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import type { ArtifactMeta } from '../contracts/types.js';
 import { AbrError } from '../contracts/types.js';
 import { newId, nowIso, sha256 } from '../util/ids.js';
-import { sessionKey, type ArtifactKey } from './keys.js';
+import { loadArtifactKey, sessionKey, type ArtifactKey } from './keys.js';
 
 /**
  * Immutable, per-session artifact store (spec §4.3 I, §8.2; docs/security-model.md, "Artifacts").
@@ -29,9 +29,14 @@ export class ArtifactStore {
     private readonly dir: string,
     private readonly sessionId: string,
     private readonly maxBytes: number,
-    master?: ArtifactKey,
+    /**
+     * The master key. Omitted: resolved from the environment (ABR_ARTIFACT_KEY_FILE / ABR_ARTIFACT_KEY),
+     * so a store is never silently unencrypted when a key is configured. null: explicitly no key.
+     */
+    master?: ArtifactKey | null,
   ) {
     mkdirSync(dir, { recursive: true, mode: 0o700 });
+    if (master === undefined) master = loadArtifactKey({ dataDir: dir });
     if (master) {
       this.key = sessionKey(master, sessionId);
       if (master.source === 'env') this.legacyKey = master.master;

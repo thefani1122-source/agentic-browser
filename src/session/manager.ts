@@ -187,7 +187,7 @@ export class SessionManager {
       write_guard: this.config.write_guard ?? 'actions',
       owner: req.owner,
     };
-    const session = new Session(opts, this.config.data_dir, this.provider, this.approvals, this.resolver, this.artifactKey);
+    const session = new Session(opts, this.config.data_dir, this.provider, this.approvals, this.resolver, this.artifactKey ?? null);
     this.sessions.set(session.id, session);
     try {
       await session.start(this.config.allow_cdp_connect);

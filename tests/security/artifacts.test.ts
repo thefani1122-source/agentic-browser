@@ -105,8 +105,8 @@ test('encrypted at rest; every read authenticates; tampering and swapping are de
   writeFileSync(join(dir, 'b', `${mb.artifact_id}.bin`), orig1);
   assert.throws(() => b.read(mb.artifact_id), /failed authentication/, 'cannot be moved between sessions');
 
-  // Without a key: stored in clear (reported), still integrity-checked by hash.
-  const c = new ArtifactStore(join(dir, 'c'), 'sess_c', 1e7);
+  // Explicitly without a key: stored in clear (reported), still integrity-checked by hash.
+  const c = new ArtifactStore(join(dir, 'c'), 'sess_c', 1e7, null);
   const mc = c.put(Buffer.from(SECRET_TEXT), { kind: 'note', mime: 'text/plain' });
   assert.equal(mc.encrypted, false);
   assert.equal(c.encrypted, false);

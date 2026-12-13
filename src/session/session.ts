@@ -274,7 +274,7 @@ export class Session {
     readonly provider: BrowserProvider,
     readonly approvals: ApprovalManager,
     resolver?: HostResolver,
-    artifactKey?: ArtifactKey,
+    artifactKey?: ArtifactKey | null,
   ) {
     this.taskId = opts.task_id || newId('task');
     this.label = opts.label;
