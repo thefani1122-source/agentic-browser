@@ -139,6 +139,9 @@ test('as an unprivileged user with a key file, the renderer is verified under se
   const common = ['--chromium-sandbox', '--data-dir', join(home, 'data')];
   try {
     const doc = spawnSync(run.argv[0], [...run.argv.slice(1), '--import', 'tsx', CLI, 'doctor', '--isolation', ...common], { cwd: ROOT, encoding: 'utf8', timeout: 120_000, env });
+    // The unprivileged user must be able to read this checkout (e.g. not under a 0700 directory).
+    // If it cannot, fail with the reason rather than a JSON parse error; never skip silently.
+    assert.ok(doc.stdout.trim(), `doctor --isolation produced no report as the unprivileged user (status ${doc.status}). Is ${ROOT} readable by that user? stderr: ${doc.stderr.slice(0, 800)}`);
     const report = JSON.parse(doc.stdout);
     const sandbox = report.isolation.find((c: { id: string }) => c.id === 'chromium_sandbox_verified');
     if (sandbox.status !== 'PASS' && /did not start with its sandbox/.test(sandbox.evidence)) {

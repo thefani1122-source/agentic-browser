@@ -50,6 +50,11 @@ All tests that existed on `main` are kept and pass. The previous full run on thi
 (adversarial 23 counted uploads shared across tests); the test was corrected to measure a per-test delta,
 not loosened.
 
+A fresh clone of the branch (`npm ci`, typecheck, build, `npm test`) first failed one test because the clone
+sat in a root-only `0700` directory that the unprivileged `abrtest` user could not read. That test now
+fails with that explanation instead of a JSON parse error. The clone was repeated in a directory readable
+by that user (see below).
+
 ## v0.1 acceptance scenarios (existing tests, unchanged and still passing)
 
 | # | Scenario (spec acceptance suite) | File | Result |
