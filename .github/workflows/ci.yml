@@ -49,6 +49,16 @@ jobs:
       - name: Security tests (real Chromium, adversarial)
         run: npm run test:security
 
+      # The run_as test needs root and a separate unprivileged user; it is skipped in the step above.
+      # Run it here as root and fail if anything is skipped, so it cannot pass silently.
+      - name: Security tests needing root (run_as to a separate uid)
+        run: |
+          set -o pipefail
+          sudo useradd --system --no-create-home --shell /usr/sbin/nologin abrtest
+          sudo -E env "PATH=$PATH" node --import tsx --test --test-timeout=300000 tests/security/commands.test.ts | tee "$RUNNER_TEMP/commands-root.tap"
+          grep -q '^# fail 0$' "$RUNNER_TEMP/commands-root.tap"
+          grep -q '^# skipped 0$' "$RUNNER_TEMP/commands-root.tap"
+
       - name: Build
         run: npm run build
 
