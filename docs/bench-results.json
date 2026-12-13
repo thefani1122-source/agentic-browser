@@ -1,0 +1,166 @@
+{
+  "environment": {
+    "node": "v22.23.5",
+    "cpus": 4,
+    "total_mem_gb": 16,
+    "platform": "linux"
+  },
+  "concurrency_peak": {
+    "server_rss_mb": 227,
+    "server_heap_mb": 115.6,
+    "server_fds": 81,
+    "descendant_processes": 43,
+    "chromium_processes": 42,
+    "descendants_rss_mb": 3556.1
+  },
+  "concurrency": {
+    "sessions": 8,
+    "calls": 240,
+    "failures": 0,
+    "wall_ms": 9564,
+    "session_create_ms": {
+      "p50": 640,
+      "p95": 665
+    },
+    "latency_ms": {
+      "browser_navigate": {
+        "n": 80,
+        "p50": 388,
+        "p95": 466,
+        "max": 530
+      },
+      "browser_act": {
+        "n": 80,
+        "p50": 409,
+        "p95": 456,
+        "max": 474
+      },
+      "browser_observe": {
+        "n": 80,
+        "p50": 56,
+        "p95": 98,
+        "max": 113
+      }
+    },
+    "baseline": {
+      "server_rss_mb": 175.4,
+      "server_heap_mb": 59.2,
+      "server_fds": 32,
+      "descendant_processes": 1,
+      "chromium_processes": 0,
+      "descendants_rss_mb": 12
+    }
+  },
+  "long_session": {
+    "calls": 300,
+    "samples": [
+      {
+        "calls": 0,
+        "server_rss_mb": 228.3,
+        "server_heap_mb": 112.1,
+        "server_fds": 39,
+        "descendant_processes": 7,
+        "chromium_processes": 6,
+        "descendants_rss_mb": 440.8
+      },
+      {
+        "calls": 50,
+        "server_rss_mb": 229.6,
+        "server_heap_mb": 114.8,
+        "server_fds": 38,
+        "descendant_processes": 7,
+        "chromium_processes": 6,
+        "descendants_rss_mb": 462.9
+      },
+      {
+        "calls": 100,
+        "server_rss_mb": 230.4,
+        "server_heap_mb": 117.9,
+        "server_fds": 38,
+        "descendant_processes": 7,
+        "chromium_processes": 6,
+        "descendants_rss_mb": 469.1
+      },
+      {
+        "calls": 150,
+        "server_rss_mb": 231.9,
+        "server_heap_mb": 118.4,
+        "server_fds": 38,
+        "descendant_processes": 7,
+        "chromium_processes": 6,
+        "descendants_rss_mb": 472
+      },
+      {
+        "calls": 200,
+        "server_rss_mb": 232.6,
+        "server_heap_mb": 116.6,
+        "server_fds": 38,
+        "descendant_processes": 7,
+        "chromium_processes": 6,
+        "descendants_rss_mb": 474
+      },
+      {
+        "calls": 250,
+        "server_rss_mb": 233.2,
+        "server_heap_mb": 119.7,
+        "server_fds": 38,
+        "descendant_processes": 7,
+        "chromium_processes": 6,
+        "descendants_rss_mb": 476.8
+      },
+      {
+        "calls": 300,
+        "server_rss_mb": 233.8,
+        "server_heap_mb": 120.2,
+        "server_fds": 38,
+        "descendant_processes": 7,
+        "chromium_processes": 6,
+        "descendants_rss_mb": 479
+      }
+    ],
+    "buffers": {
+      "network": 3,
+      "console": 0,
+      "timeline_seq": 305
+    }
+  },
+  "churn": {
+    "cycles": 30,
+    "avg_cycle_ms": 147,
+    "before": {
+      "server_rss_mb": 234.1,
+      "server_heap_mb": 121,
+      "server_fds": 32,
+      "descendant_processes": 1,
+      "chromium_processes": 0,
+      "descendants_rss_mb": 12.1
+    },
+    "after": {
+      "server_rss_mb": 239.1,
+      "server_heap_mb": 118.7,
+      "server_fds": 32,
+      "descendant_processes": 1,
+      "chromium_processes": 0,
+      "descendants_rss_mb": 12.1
+    }
+  },
+  "crash_recovery": {
+    "crash_detected": true,
+    "detect_ms": 40,
+    "recover_ms": 123,
+    "recover_status": "success",
+    "usable_after": true
+  },
+  "cancellation_ms": {
+    "p50": 41,
+    "max": 43
+  },
+  "after_shutdown": {
+    "server_rss_mb": 234.4,
+    "server_heap_mb": 79.7,
+    "server_fds": 30,
+    "descendant_processes": 1,
+    "chromium_processes": 0,
+    "descendants_rss_mb": 12.1
+  }
+}

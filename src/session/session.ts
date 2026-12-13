@@ -803,7 +803,16 @@ export class Session {
     const blocked = this.blockedRequests.get(req) ?? (failure && /BLOCKED_BY_CLIENT/.test(failure) ? this.redirectBlocks.get(req.url()) : undefined);
     if (blocked) rec.blocked_by_policy = blocked;
     if (failure) {
-      rec.failure = blocked ? `blocked by policy: ${blocked}` : failure;
+      let cause: string | undefined;
+      if (!blocked) {
+        try {
+          const u = new URL(rec.url);
+          cause = this.egress.upstreamError(`${u.hostname.replace(/^\[|\]$/g, '')}:${u.port || (u.protocol === 'https:' ? 443 : 80)}`);
+        } catch {
+          /* not a URL */
+        }
+      }
+      rec.failure = blocked ? `blocked by policy: ${blocked}` : cause ? `${failure} (destination unreachable: ${cause.trim()})` : failure;
       this.timeline.append('request_failed', { request_id: rec.request_id, url: rec.url, failure: rec.failure, resource_type: rec.resource_type }, { tab_id: rec.tab_id, action_id: rec.action_id });
     } else if (rec.status && rec.status >= 400) {
       this.timeline.append('http_error', { request_id: rec.request_id, url: rec.url, status: rec.status, method: rec.method }, { tab_id: rec.tab_id, action_id: rec.action_id });

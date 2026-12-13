@@ -705,6 +705,16 @@ export async function navigate(session: Session, input: { url?: string; op?: 'go
         return done('blocked_by_policy', { code: 'ORIGIN_NOT_ALLOWED', message: `Navigation was blocked by the origin policy${res.events.policy_blocks[0] ? `: ${res.events.policy_blocks[0].reason} (${res.events.policy_blocks[0].url})` : ''}` });
       }
       if (/Timeout/i.test(msg)) return done('timed_out', { code: 'NAVIGATION_TIMEOUT', message: msg.split('\n')[0], hint: 'The page may still be usable; observe it.' });
+      let cause: string | undefined;
+      try {
+        const u = new URL(input.url ?? tab.page.url());
+        cause = session.egress.upstreamError(`${u.hostname.replace(/^\[|\]$/g, '')}:${u.port || (u.protocol === 'https:' ? 443 : 80)}`);
+      } catch {
+        /* no URL */
+      }
+      if (cause) {
+        return done('failed', { code: 'CONNECTION_FAILED', message: `Could not connect to the destination: ${cause.trim()}. It sent no HTTP response; this is a network/server availability problem, not an application error page.`, hint: 'Check that the server is up (browser_diagnostics deployment health), then retry.' });
+      }
       return done('failed', { code: 'NAVIGATION_FAILED', message: session.redactor.text(msg.split('\n')[0]) });
     }
     session.currentActionId = undefined;

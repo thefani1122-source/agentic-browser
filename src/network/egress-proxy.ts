@@ -56,6 +56,26 @@ export class EgressProxy {
   port = 0;
   stats = { allowed: 0, blocked: 0, auth_failures: 0, errors: 0 };
   readonly recentBlocks: EgressDecisionEvent[] = [];
+  /**
+   * Allowed destinations that could not be reached (refused, reset, unreachable), by host:port.
+   * The proxy fails the browser's connection instead of answering with a synthetic HTTP error, so
+   * pages see a network error exactly as they would without the proxy; the session reads the real
+   * cause from here to report it.
+   */
+  private upstreamErrors = new Map<string, { error: string; at: number }>();
+
+  upstreamError(hostPort: string, withinMs = 15_000): string | undefined {
+    const e = this.upstreamErrors.get(hostPort.toLowerCase());
+    return e && Date.now() - e.at <= withinMs ? e.error : undefined;
+  }
+
+  private noteUpstreamError(host: string, port: number, e: unknown): void {
+    this.stats.errors++;
+    const key = `${host.replace(/^\[|\]$/g, '')}:${port}`.toLowerCase();
+    this.upstreamErrors.delete(key);
+    this.upstreamErrors.set(key, { error: ((e as NodeJS.ErrnoException).code ?? '') + ' ' + String((e as Error).message ?? e).split('\n')[0], at: Date.now() });
+    if (this.upstreamErrors.size > 200) this.upstreamErrors.delete(this.upstreamErrors.keys().next().value!);
+  }
 
   constructor(
     private readonly policy: () => OriginPolicy,
@@ -166,7 +186,8 @@ export class EgressProxy {
     try {
       upstream = await this.dial(d.addresses, port);
     } catch (e) {
-      this.stats.errors++;
+      // A failed CONNECT is already a network error in the browser (ERR_TUNNEL_CONNECTION_FAILED).
+      this.noteUpstreamError(host, port, e);
       client.end(`HTTP/1.1 502 Bad Gateway\r\nX-ABR-Error: ${encodeURIComponent((e as Error).message).slice(0, 200)}\r\nContent-Length: 0\r\n\r\n`);
       return;
     }
@@ -232,8 +253,11 @@ export class EgressProxy {
     try {
       socket = await this.dial(d.addresses, port);
     } catch (e) {
-      this.stats.errors++;
-      res.writeHead(502, { 'x-abr-error': encodeURIComponent((e as Error).message).slice(0, 200) }).end();
+      // Not a synthetic 502: that would tell the page (and the agent) the application answered with
+      // an HTTP error. Fail the connection so the browser reports a network error, as it would
+      // without the proxy; the cause is kept for the session (upstreamError).
+      this.noteUpstreamError(host, port, e);
+      req.socket.destroy();
       return;
     }
     this.track(socket);
@@ -246,8 +270,9 @@ export class EgressProxy {
       res.writeHead(r.statusCode ?? 502, r.statusMessage, out);
       r.pipe(res);
     });
-    up.on('error', () => {
-      if (!res.headersSent) res.writeHead(502).end();
+    up.on('error', (e) => {
+      this.noteUpstreamError(host, port, e);
+      if (!res.headersSent) req.socket.destroy();
       else res.destroy();
     });
     req.pipe(up);
