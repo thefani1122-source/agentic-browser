@@ -8,6 +8,7 @@ import { PlaywrightProvider } from '../provider/playwright.js';
 import type { BrowserProvider, EngineName } from '../provider/types.js';
 import { logger } from '../util/log.js';
 import type { CommandSpec } from '../integrations/command-runner.js';
+import type { ConnectorsConfig } from '../integrations/observability.js';
 import { loadArtifactKey, type ArtifactKey } from '../evidence/keys.js';
 import { Session, type SessionCreateOptions, type WriteGuardMode } from './session.js';
 
@@ -43,6 +44,8 @@ export interface ServerConfig {
   write_guard: WriteGuardMode;
   /** Operator-allow-listed commands (see CommandSpec: env allow-list, limits, run_as). */
   commands: Record<string, CommandSpec>;
+  /** Observability connectors (logs, read-only DB, tracing, metrics, deployment health). Operator-only. */
+  connectors?: ConnectorsConfig;
 }
 
 export const DEFAULT_SERVER_CONFIG: ServerConfig = {
@@ -185,6 +188,7 @@ export class SessionManager {
       network_layers: effective.layers,
       chromium_sandbox: this.config.chromium_sandbox,
       write_guard: this.config.write_guard ?? 'actions',
+      trace_propagation_origins: this.config.connectors?.tracing?.propagate_origins,
       owner: req.owner,
     };
     const session = new Session(opts, this.config.data_dir, this.provider, this.approvals, this.resolver, this.artifactKey ?? null);
@@ -196,7 +200,7 @@ export class SessionManager {
       this.sessions.delete(session.id);
       throw e;
     }
-    logger.info('session created', { session_id: session.id, level, engine: opts.engine });
+    logger.info('session created', { session_id: session.id, permission_level: level, engine: opts.engine });
     return { session, warnings };
   }
 

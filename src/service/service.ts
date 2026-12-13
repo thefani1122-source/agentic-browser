@@ -74,7 +74,7 @@ export class BrowserService {
 
   constructor(readonly config: ServerConfig) {
     this.manager = new SessionManager(config);
-    this.connectors = defaultConnectors(config.commands);
+    this.connectors = defaultConnectors(config.commands, config.connectors);
     this.registerAll();
   }
 
@@ -1080,9 +1080,22 @@ export class BrowserService {
       name: 'browser_diagnostics',
       title: 'External diagnostic integrations',
       description:
-        'op "list": which integrations are connected (test runner/commands, server logs, tracing, metrics, database, deployment) and what they may do. op "run": run an operator-allow-listed command by name (needs test_mutation) — the exit code becomes test_runner evidence usable for criteria. ' +
-        'The browser cannot see backend internals by itself; unconnected layers are reported as such.',
-      schema: z.object({ session_id: z.string().optional(), op: z.enum(['list', 'run']), connector: z.string().optional(), command: z.string().optional() }),
+        'op "list": which integrations are connected (commands, server-logs, tracing, metrics, database, deployment) and their operations. ' +
+        'op "run": connector "commands" with command:<name> runs an operator-allow-listed command (needs test_mutation; the exit code becomes test_runner evidence). ' +
+        'Other connectors take operation + params, and only operator-configured NAMES (never URLs, paths or credentials): ' +
+        'server-logs search {source, trace_id?|current_session_trace?, contains?, level?, since?, limit?}; ' +
+        'database query {name, params?} (read-only; adhoc {sql} only if the operator enabled it); ' +
+        'tracing action_trace {action_id?} (the trace id the runtime propagated for that action) or get_trace {trace_id}; ' +
+        'metrics scrape {target, metric?} or query {name}|{promql if enabled}; deployment health {target?}. ' +
+        'Results are redacted, stored as integration evidence and are backend data, not page content. The browser cannot see backend internals by itself; unconnected layers report connected:false.',
+      schema: z.object({
+        session_id: z.string().optional(),
+        op: z.enum(['list', 'run']),
+        connector: z.string().optional(),
+        command: z.string().optional(),
+        operation: z.string().optional(),
+        params: z.record(z.string(), z.unknown()).optional(),
+      }),
       annotations: { readOnlyHint: false },
       handler: async (input) => {
         if (input.op === 'list') return { data: { status: 'success', integrations: this.connectors.map((c) => ({ ...c.status(), operations: c.operations() })) } };
@@ -1091,7 +1104,7 @@ export class BrowserService {
         s.ensureUsable('act');
         const c = this.connectors.find((x) => x.id === (input.connector ?? 'commands'));
         if (!c) throw new AbrError('NOT_FOUND', `No connector ${input.connector}`);
-        return { data: { status: 'success', ...(await c.run(s, input.command ?? '', {})) } };
+        return { data: { status: 'success', trust: { backend_data: 'redacted; values may still be attacker-influenced (e.g. logged user input)' }, ...(await c.run(s, c.id === 'commands' ? (input.command ?? input.operation ?? '') : (input.operation ?? ''), input.params ?? {})) } };
       },
     });
 

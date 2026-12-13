@@ -51,6 +51,8 @@ Server options
   --behind-tls-proxy        a trusted reverse proxy terminates TLS; requests without X-Forwarded-Proto: https are refused
   --command-config FILE     JSON map of command name to {cmd, args, cwd, env, inherit_env, run_as, limits,
                             timeout_ms}. Commands start from an empty environment; only inherit_env passes through.
+  --connectors-config FILE  JSON ConnectorsConfig: logs, database (read-only), tracing, metrics, deployment
+                            health (see docs/connectors.md). Credentials are named by env var, never inline.
   --allow-cdp-connect       allow sessions to attach to an existing CDP endpoint (off by default)
   --allow-sensitive-data    allow sessions to request unredacted values (off by default)
   --max-sessions N          concurrent session limit (default 8)
@@ -77,6 +79,7 @@ const { values: opt, positionals } = parseArgs({
     'test-origin': { type: 'string', multiple: true },
     'allow-command': { type: 'string', multiple: true },
     'command-config': { type: 'string' },
+    'connectors-config': { type: 'string' },
     'tls-cert': { type: 'string' },
     'tls-key': { type: 'string' },
     'behind-tls-proxy': { type: 'boolean' },
@@ -133,6 +136,7 @@ function serverConfig(): ServerConfig {
     default_allowed_origins: defaults,
     test_origins: opt['test-origin'] ?? [],
     commands,
+    connectors: opt['connectors-config'] ? (JSON.parse(readFileSync(resolve(String(opt['connectors-config'])), 'utf8')) as ServerConfig['connectors']) : undefined,
     allow_cdp_connect: !!opt['allow-cdp-connect'],
     allow_sensitive_data: !!opt['allow-sensitive-data'],
     max_sessions: opt['max-sessions'] ? Number(opt['max-sessions']) : DEFAULT_SERVER_CONFIG.max_sessions,

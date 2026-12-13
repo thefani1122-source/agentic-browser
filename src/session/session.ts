@@ -18,6 +18,7 @@ import { VITALS_INIT, pageFn } from '../observation/inpage.js';
 import type { ApprovalManager } from '../policy/approvals.js';
 import { EgressProxy } from '../network/egress-proxy.js';
 import { canonicalOrigin, type HostResolver } from '../policy/network.js';
+import { traceparentFor } from '../integrations/observability.js';
 import { SessionPolicy, type RiskClass, type SessionPolicyConfig } from '../policy/policy.js';
 import { classifyRisk, riskRank } from '../policy/risk.js';
 import { Redactor, type RedactionOptions } from '../policy/redact.js';
@@ -132,6 +133,8 @@ export interface SessionCreateOptions {
   write_guard?: WriteGuardMode;
   /** Principal that created the session; other agent principals cannot see it. */
   owner?: string;
+  /** Origins (from the operator's tracing connector) that receive a W3C traceparent header. */
+  trace_propagation_origins?: string[];
 }
 
 const MAX_RECORDS = 3000;
@@ -702,6 +705,15 @@ export class Session {
       if (req.isNavigationRequest()) await route.fulfill({ status: 204, headers: { 'x-abr-write-held': '1' }, body: '' }).catch(() => route.abort('blockedbyclient').catch(() => undefined));
       else await route.abort('blockedbyclient').catch(() => undefined);
       return;
+    }
+    const prop = this.opts.trace_propagation_origins;
+    if (prop?.length) {
+      const o = canonicalOrigin(req.url());
+      if (o && prop.includes(o)) {
+        // Correlate backend spans/logs with the agent action that caused the request.
+        await route.fallback({ headers: { ...req.headers(), traceparent: traceparentFor(this.id, this.currentActionId) } }).catch(() => undefined);
+        return;
+      }
     }
     await route.fallback().catch(() => undefined);
   }

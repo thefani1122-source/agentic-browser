@@ -5,12 +5,14 @@ import { AbrError } from '../contracts/types.js';
 import type { IntegrationStatus } from '../evidence/report.js';
 import type { Session } from '../session/session.js';
 import { truncate } from '../util/ids.js';
+import { DatabaseConnector, DeploymentConnector, LogConnector, MetricsConnector, TracingConnector, type ConnectorsConfig } from './observability.js';
 import { redactValues, runCommand, serverSecretValues, validateCommandSpec, type CommandSpec } from './command-runner.js';
 
 /**
  * Optional diagnostic integrations (spec §10). Each connector declares what it can see and its
- * permission scope. Only the command runner is implemented; the others are declared so reports can
- * state plainly that those layers were not inspected.
+ * permission scope. The command runner is here; logs, database, tracing, metrics and deployment
+ * health are in observability.ts. Unconfigured connectors report connected:false so reports state
+ * plainly that those layers were not inspected.
  */
 export interface DiagnosticConnector {
   id: string;
@@ -106,13 +108,14 @@ class NotConnected implements DiagnosticConnector {
   }
 }
 
-export function defaultConnectors(commands: Record<string, CommandSpec>): DiagnosticConnector[] {
+export function defaultConnectors(commands: Record<string, CommandSpec>, cfg: ConnectorsConfig = {}): DiagnosticConnector[] {
+  const metrics = cfg.metrics && (cfg.metrics.prometheus_url || cfg.metrics.scrape_targets) ? new MetricsConnector(cfg.metrics) : undefined;
   return [
     new CommandRunnerConnector(commands),
-    new NotConnected('server-logs', 'server_logs', 'no log connector implemented/configured'),
-    new NotConnected('tracing', 'tracing', 'no distributed tracing connector implemented/configured'),
-    new NotConnected('metrics', 'metrics', 'no metrics connector implemented/configured'),
-    new NotConnected('database', 'database', 'no read-only database connector implemented/configured'),
-    new NotConnected('deployment', 'deployment', 'no deployment/health connector implemented/configured'),
+    cfg.logs && Object.keys(cfg.logs.sources ?? {}).length ? new LogConnector(cfg.logs) : new NotConnected('server-logs', 'server_logs', 'not configured (connectors.logs.sources)'),
+    cfg.tracing ? new TracingConnector(cfg.tracing) : new NotConnected('tracing', 'tracing', 'not configured (connectors.tracing: otlp_file or jaeger)'),
+    metrics ?? new NotConnected('metrics', 'metrics', 'not configured (connectors.metrics: prometheus_url or scrape_targets)'),
+    cfg.database ? new DatabaseConnector(cfg.database) : new NotConnected('database', 'database', 'not configured (connectors.database: sqlite or postgres, read-only)'),
+    cfg.deployment && Object.keys(cfg.deployment.targets ?? {}).length ? new DeploymentConnector(cfg.deployment) : new NotConnected('deployment', 'deployment', 'not configured (connectors.deployment.targets)'),
   ];
 }
