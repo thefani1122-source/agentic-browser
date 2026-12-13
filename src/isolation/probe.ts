@@ -208,12 +208,27 @@ export function staticChecks(cfg: ServerConfig, transport?: TransportFacts): Iso
     evidence: `write_guard=${cfg.write_guard}`,
   });
   const sameUid = Object.entries(cfg.commands).filter(([, c]) => c.run_as === undefined).map(([n]) => n);
+  const withRunAs = Object.entries(cfg.commands).filter(([, c]) => c.run_as !== undefined).map(([n]) => n);
+  // run_as switches uid at spawn, which needs root or CAP_SETUID+CAP_SETGID. An unprivileged server
+  // without them cannot honour it: the command would fail at run time, so say so now.
+  const capEff = BigInt('0x' + (self.CapEff ?? '0'));
+  const canSwitch = uid === 0 || ((capEff >> 6n) & 1n) === 1n && ((capEff >> 7n) & 1n) === 1n;
+  const cmdStatus = sameUid.length || (withRunAs.length && !canSwitch) ? 'FAIL' : 'PASS';
   checks.push({
     id: 'commands_separate_uid',
-    status: sameUid.length ? 'FAIL' : 'PASS',
+    status: cmdStatus,
     required_for_production: true,
-    evidence: Object.keys(cfg.commands).length ? (sameUid.length ? `commands running as the server uid: ${sameUid.join(', ')}` : 'every command has run_as') : 'no commands configured',
-    remedy: sameUid.length ? 'A command running as the server uid can read the server environment (/proc) and data directory. Configure run_as, or run commands from a separate runner deployment.' : undefined,
+    evidence: !Object.keys(cfg.commands).length
+      ? 'no commands configured'
+      : sameUid.length
+        ? `commands running as the server uid: ${sameUid.join(', ')}`
+        : canSwitch
+          ? 'every command has run_as and the server can switch uid'
+          : `every command has run_as, but uid ${uid} has no CAP_SETUID/CAP_SETGID, so run_as cannot be honoured`,
+    remedy:
+      cmdStatus === 'PASS'
+        ? undefined
+        : 'A command running as the server uid can read the server environment (/proc) and data directory. With an unprivileged server, run_as cannot switch users: run commands from a separate runner deployment (not provided) or configure no commands in production.',
   });
   if (transport) {
     const loop = ['127.0.0.1', '::1', 'localhost'].includes(transport.host);

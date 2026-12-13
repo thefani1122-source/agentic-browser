@@ -154,6 +154,14 @@ test('as an unprivileged user with a key file, the renderer is verified under se
     assert.deepEqual(report.failing_required, []);
     assert.equal(doc.status, 0);
 
+    // run_as cannot be honoured by an unprivileged server: the check must say so, not pass.
+    const cmdFile = join(home, 'commands.json');
+    writeFileSync(cmdFile, JSON.stringify({ t: { cmd: 'true', run_as: 'nobody' } }), { mode: 0o644 });
+    const withCmd = spawnSync(run.argv[0], [...run.argv.slice(1), '--import', 'tsx', CLI, 'doctor', '--isolation', ...common, '--command-config', cmdFile], { cwd: ROOT, encoding: 'utf8', timeout: 120_000, env });
+    const cmdCheck = JSON.parse(withCmd.stdout).isolation.find((c: { id: string }) => c.id === 'commands_separate_uid');
+    assert.equal(cmdCheck.status, 'FAIL', JSON.stringify(cmdCheck));
+    assert.match(cmdCheck.evidence, /cannot be honoured/);
+
     // The production profile now starts and listens.
     const child = spawn(run.argv[0], [...run.argv.slice(1), '--import', 'tsx', CLI, 'serve', '--profile', 'production', '--port', '0', ...common], { cwd: ROOT, env, stdio: ['ignore', 'ignore', 'pipe'] });
     let err = '';
