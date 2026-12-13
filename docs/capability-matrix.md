@@ -9,6 +9,11 @@ Engines installed where the recorded test runs happened: **Chromium only**. Fire
 not installed, and their download host is not reachable from the build environment. Nothing below has
 been run on them.
 
+Chromium builds verified: **Chromium 158.0.8127.88** headless shell (development container) and **Chrome for
+Testing 153.0.8010.12** headless shell, the build Playwright 1.63 installs (GitHub Actions, and locally).
+The two behave differently: 153 drops a proxy auth challenge when a second CDP `Fetch` client is enabled
+(fixed; see test-results H13). Run the suites again when you change the Chromium build.
+
 | Capability | Chromium | Firefox | WebKit | Implemented by |
 |---|---|---|---|---|
 | Navigation, tabs, popups, frames, dialogs, downloads, uploads | ✅ verified | ⚠️ implemented, not tested | ⚠️ implemented, not tested | Playwright |

@@ -144,7 +144,10 @@ test('as an unprivileged user with a key file, the renderer is verified under se
     assert.ok(doc.stdout.trim(), `doctor --isolation produced no report as the unprivileged user (status ${doc.status}). Is ${ROOT} readable by that user? stderr: ${doc.stderr.slice(0, 800)}`);
     const report = JSON.parse(doc.stdout);
     const sandbox = report.isolation.find((c: { id: string }) => c.id === 'chromium_sandbox_verified');
-    if (sandbox.status !== 'PASS' && /did not start with its sandbox/.test(sandbox.evidence)) {
+    // Skip only for a genuine sandbox refusal by the host; any other launch failure (e.g. a browser the
+    // user cannot read) is a real failure of this test, not "not tested".
+    const sandboxRefused = /did not start with its sandbox/.test(sandbox.evidence) && /sandbox|namespace|zygote|setuid|EPERM|Operation not permitted/i.test(sandbox.evidence.replace(/^Chromium did not start with its sandbox:/, ''));
+    if (sandbox.status !== 'PASS' && sandboxRefused) {
       // A host that forbids unprivileged sandboxes (e.g. AppArmor userns restriction) is a real
       // deployment blocker; report it as not tested here rather than passing.
       t.skip(`NOT TESTED on this host: ${sandbox.evidence}`);

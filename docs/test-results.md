@@ -53,7 +53,14 @@ not loosened.
 A fresh clone of the branch (`npm ci`, typecheck, build, `npm test`) first failed one test because the clone
 sat in a root-only `0700` directory that the unprivileged `abrtest` user could not read. That test now
 fails with that explanation instead of a JSON parse error. The clone was repeated in a directory readable
-by that user (see below).
+by that user: unit 18/18, integration 39/39, security 48/48, exit 0 (commit `a14b662`, Chromium 158).
+
+After the CI finding H13, the full suite was rerun locally on **Chrome for Testing 153.0.8010.12** (the CI
+build) at commit `c30d4ce`: unit 18/18, integration 39/39, security 48 pass + 1 skipped, exit 0. The skip
+was the unprivileged-sandbox test, because the downloaded 153 build sat in a directory the test user could
+not read. That exposed a test that was too lenient: it treated any launch failure as "host forbids the
+sandbox" and skipped. It now skips only for a genuine sandbox refusal and fails otherwise. With the build
+moved to a readable path, `security/isolation` passed 4/4 on 153 (`Seccomp=2 NoNewPrivs=1`).
 
 ## v0.1 acceptance scenarios (existing tests, unchanged and still passing)
 
@@ -183,6 +190,7 @@ this load, not capacity on real websites.
 | H10 | Medium | Unreachable destination reported as a successful navigation with HTTP 502 (proxy's synthetic response) | `integration/reliability` network interruption |
 | H11 | Low | A log field named `level` overwrote the log level | `unit/log` |
 | H12 | Medium | `run_as` reported as isolation although an unprivileged server cannot switch uid | `security/isolation` doctor test |
+| H13 | High (availability) | Found by the first CI run: on Chrome for Testing 153, the build Playwright 1.63 downloads, the redirect guard's CDP `Fetch` client made Chromium drop the egress proxy's 407 challenge, so every request failed. The dev container's Chromium 158 did not show it. The guard now answers only its own proxy's challenge | `security/network`: "proxy credentials are given only to the session proxy…" plus the whole suite on 153 |
 
 ## NOT TESTED / known limitations
 
