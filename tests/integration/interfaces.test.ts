@@ -74,7 +74,10 @@ test('REST + SSE via the TypeScript SDK; operator-only endpoints; CLI', async ()
   const base = `http://127.0.0.1:${port}`;
   try {
     assert.equal((await fetch(`${base}/v1/sessions`)).status, 401, 'no token, no access');
-    assert.equal((await fetch(`${base}/v1/sessions?token=${tokens.agent}`)).status, 401, 'query tokens only for stream/live endpoints');
+    // Stricter than before: long-lived tokens in URLs are refused everywhere (they end up in logs
+    // and history); stream/live endpoints use short-lived tickets (tests/security/transport.test.ts).
+    assert.equal((await fetch(`${base}/v1/sessions?token=${tokens.agent}`)).status, 400, 'tokens are not accepted in URLs');
+    assert.equal((await fetch(`${base}/v1/sessions/x/stream?token=${tokens.agent}`)).status, 400, 'not even on stream endpoints');
     const agent = new AbrClient(base, tokens.agent);
     const op = new AbrClient(base, tokens.operator);
     assert.ok((await agent.tools()).some((t) => t.name === 'browser_act'));

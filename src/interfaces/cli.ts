@@ -6,7 +6,7 @@ import { BrowserService } from '../service/service.js';
 import { DEFAULT_SERVER_CONFIG, type ServerConfig } from '../session/manager.js';
 import type { WriteGuardMode } from '../session/session.js';
 import { PERMISSION_LEVELS, type PermissionLevel } from '../contracts/types.js';
-import { createHttpServer, listen, loadOrCreateTokens } from './http.js';
+import { assertTransportSafe, createHttpServer, listen, loadOrCreateTokens, type HttpOptions } from './http.js';
 import { runMcpStdio } from './mcp.js';
 import { AbrClient } from '../sdk/client.js';
 import { probeEngines } from '../provider/playwright.js';
@@ -44,6 +44,8 @@ Server options
                             agent actions until a human approves), "strict" (also outside actions), "off" (labels only)
   --test-origin ORIGIN      origin whose data is disposable test data (repeatable)
   --allow-command NAME=CMD  register a test command connector, e.g. unit="npm test" (repeatable)
+  --tls-cert FILE --tls-key FILE  serve HTTPS (required for a non-loopback --host unless --behind-tls-proxy)
+  --behind-tls-proxy        a trusted reverse proxy terminates TLS; requests without X-Forwarded-Proto: https are refused
   --command-config FILE     JSON map of command name to {cmd, args, cwd, env, inherit_env, run_as, limits,
                             timeout_ms}. Commands start from an empty environment; only inherit_env passes through.
   --allow-cdp-connect       allow sessions to attach to an existing CDP endpoint (off by default)
@@ -72,6 +74,9 @@ const { values: opt, positionals } = parseArgs({
     'test-origin': { type: 'string', multiple: true },
     'allow-command': { type: 'string', multiple: true },
     'command-config': { type: 'string' },
+    'tls-cert': { type: 'string' },
+    'tls-key': { type: 'string' },
+    'behind-tls-proxy': { type: 'boolean' },
     'allow-cdp-connect': { type: 'boolean' },
     'allow-sensitive-data': { type: 'boolean' },
     'max-sessions': { type: 'string' },
@@ -170,12 +175,22 @@ async function main(): Promise<void> {
       const cfg = serverConfig();
       const service = new BrowserService(cfg);
       const tokens = loadOrCreateTokens(cfg.data_dir);
-      const server = createHttpServer(service, tokens);
       const host = opt.host ?? '127.0.0.1';
+      const httpOpts: HttpOptions = {
+        tls: opt['tls-cert'] || opt['tls-key'] ? { cert: readFileSync(resolve(String(opt['tls-cert'] ?? fail('--tls-cert is required with --tls-key')))), key: readFileSync(resolve(String(opt['tls-key'] ?? fail('--tls-key is required with --tls-cert')))) } : undefined,
+        behindTlsProxy: !!opt['behind-tls-proxy'],
+      };
+      try {
+        assertTransportSafe(host, httpOpts);
+      } catch (e) {
+        fail((e as Error).message);
+      }
+      const server = createHttpServer(service, tokens, httpOpts);
       const port = await listen(server, Number(opt.port ?? 8787), host);
-      if (host !== '127.0.0.1' && host !== 'localhost') process.stderr.write('WARNING: listening on a non-loopback address; put TLS in front of it.\n');
+      const scheme = httpOpts.tls ? 'https' : 'http';
+      // Never print tokens: only where they live.
       process.stderr.write(
-        `ABR listening on http://${host}:${port}\n  operator console: http://${host}:${port}/console\n  tokens: ${cfg.data_dir}/tokens.json (or ABR_AGENT_TOKEN / ABR_OPERATOR_TOKEN)\n  max level: ${cfg.max_level}; default origins: ${cfg.default_allowed_origins.join(', ')}\n`,
+        `ABR listening on ${scheme}://${host}:${port}${httpOpts.behindTlsProxy ? ' (behind a TLS proxy: only X-Forwarded-Proto: https requests are served)' : ''}\n  operator console: ${scheme}://${host}:${port}/console\n  tokens: ${cfg.data_dir}/tokens.json (or ABR_AGENT_TOKEN / ABR_OPERATOR_TOKEN)\n  max level: ${cfg.max_level}; default origins: ${cfg.default_allowed_origins.join(', ')}\n`,
       );
       onShutdown(service, () => server.close());
       return;

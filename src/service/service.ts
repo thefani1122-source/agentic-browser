@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { writeFileSync, readdirSync, statSync } from 'node:fs';
 import { basename, join } from 'node:path';
 import { z } from 'zod';
@@ -51,6 +52,21 @@ export function errorOutput(e: unknown): ToolOutput {
   return { data: { status: 'failed', error: { code: 'INTERNAL', message: msg } } };
 }
 
+/**
+ * Who is calling. Interfaces with several principals (REST: one agent token per principal) pass it;
+ * sessions remember their creator and other agent principals cannot see or use them. The operator
+ * and in-process callers (no principal) see every session.
+ */
+export interface CallContext {
+  principal?: string;
+}
+const callContext = new AsyncLocalStorage<CallContext>();
+
+export function mayAccess(principal: string | undefined, s: Session): boolean {
+  if (!principal || principal === 'operator') return true;
+  return !s.owner || s.owner === principal;
+}
+
 export class BrowserService {
   readonly manager: SessionManager;
   readonly connectors: DiagnosticConnector[];
@@ -71,7 +87,16 @@ export class BrowserService {
   }
 
   /** Validate and run a tool. Never throws for tool-level failures: they become structured statuses. */
-  async call(name: string, rawInput: unknown): Promise<ToolOutput> {
+  async call(name: string, rawInput: unknown, ctx: CallContext = {}): Promise<ToolOutput> {
+    return callContext.run(ctx, () => this.callInner(name, rawInput));
+  }
+
+  /** Sessions this principal may see: its own, or all for the operator / in-process callers. */
+  visibleSessions(principal?: string): Session[] {
+    return this.manager.list().filter((s) => mayAccess(principal, s));
+  }
+
+  private async callInner(name: string, rawInput: unknown): Promise<ToolOutput> {
     const tool = this.tools.get(name);
     if (!tool) return { data: { status: 'unsupported', error: { code: 'UNKNOWN_TOOL', message: `No tool named ${name}` } } };
     const parsed = tool.schema.safeParse(rawInput ?? {});
@@ -92,7 +117,10 @@ export class BrowserService {
   }
 
   private session(id: string): Session {
-    return this.manager.get(id);
+    const s = this.manager.get(id);
+    // Another principal's session is reported exactly like a missing one: no existence oracle.
+    if (!mayAccess(callContext.getStore()?.principal, s)) throw new AbrError('SESSION_NOT_FOUND', `No session ${id}`);
+    return s;
   }
 
   private integrationStatus() {
@@ -139,7 +167,8 @@ export class BrowserService {
       }).strict(),
       annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
       handler: async (input) => {
-        const { session, warnings } = await this.manager.create(input);
+        const principal = callContext.getStore()?.principal;
+        const { session, warnings } = await this.manager.create({ ...input, owner: principal && principal !== 'operator' ? principal : undefined });
         return {
           data: {
             status: 'success',
