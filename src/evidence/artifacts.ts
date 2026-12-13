@@ -1,32 +1,45 @@
-import { createCipheriv, createDecipheriv, createHash, randomBytes } from 'node:crypto';
+import { createCipheriv, createDecipheriv, randomBytes } from 'node:crypto';
 import { chmodSync, mkdirSync, readFileSync, writeFileSync, appendFileSync, existsSync } from 'node:fs';
 import { join } from 'node:path';
 import type { ArtifactMeta } from '../contracts/types.js';
 import { AbrError } from '../contracts/types.js';
 import { newId, nowIso, sha256 } from '../util/ids.js';
+import { sessionKey, type ArtifactKey } from './keys.js';
 
 /**
- * Immutable, per-session artifact store (spec §4.3 I, §8.2). Each artifact is written once, made
- * read-only, hashed (sha256 of the plaintext), and optionally encrypted at rest with AES-256-GCM
- * when ABR_ARTIFACT_KEY is set. Agents receive ids + metadata; bytes are fetched on request.
+ * Immutable, per-session artifact store (spec §4.3 I, §8.2; docs/security-model.md, "Artifacts").
+ * Each artifact is written once, made read-only and hashed (sha256 of the plaintext). With an
+ * artifact key (keys.ts) the bytes are encrypted at rest with AES-256-GCM under a per-session key,
+ * with the session and artifact ids as additional authenticated data, so a file swapped between
+ * artifacts or sessions fails to decrypt. Every read verifies authenticity (GCM) and the plaintext
+ * hash before returning anything. Agents receive ids + metadata; bytes are fetched on request.
+ *
+ * Not encrypted: the metadata index (kind, mime, size, hash, redacted URL, description), which is
+ * needed to list artifacts without the key.
  */
-function keyFromEnv(): Buffer | undefined {
-  const raw = process.env.ABR_ARTIFACT_KEY;
-  if (!raw) return undefined;
-  return createHash('sha256').update(raw).digest();
-}
+const MAGIC = Buffer.from('ABR2');
 
 export class ArtifactStore {
   private metas = new Map<string, ArtifactMeta>();
   private totalBytes = 0;
-  private readonly key = keyFromEnv();
+  private readonly key?: Buffer;
+  private readonly legacyKey?: Buffer;
 
   constructor(
     private readonly dir: string,
     private readonly sessionId: string,
     private readonly maxBytes: number,
+    master?: ArtifactKey,
   ) {
     mkdirSync(dir, { recursive: true, mode: 0o700 });
+    if (master) {
+      this.key = sessionKey(master, sessionId);
+      if (master.source === 'env') this.legacyKey = master.master;
+    }
+  }
+
+  get encrypted(): boolean {
+    return !!this.key;
   }
 
   get bytesUsed(): number {
@@ -54,8 +67,9 @@ export class ArtifactStore {
     if (this.key) {
       const iv = randomBytes(12);
       const c = createCipheriv('aes-256-gcm', this.key, iv);
+      c.setAAD(this.aad(artifact_id));
       const enc = Buffer.concat([c.update(data), c.final()]);
-      stored = Buffer.concat([iv, c.getAuthTag(), enc]);
+      stored = Buffer.concat([MAGIC, iv, c.getAuthTag(), enc]);
     }
     writeFileSync(path, stored, { flag: 'wx', mode: 0o400 });
     chmodSync(path, 0o400);
@@ -80,14 +94,29 @@ export class ArtifactStore {
     if (!existsSync(path)) throw new AbrError('ARTIFACT_NOT_FOUND', `Artifact ${id} was deleted by retention`);
     let data = readFileSync(path);
     if (meta.encrypted) {
-      if (!this.key) throw new AbrError('ARTIFACT_KEY_MISSING', 'Artifact is encrypted but ABR_ARTIFACT_KEY is not set');
-      const iv = data.subarray(0, 12);
-      const tag = data.subarray(12, 28);
-      const d = createDecipheriv('aes-256-gcm', this.key, iv);
-      d.setAuthTag(tag);
-      data = Buffer.concat([d.update(data.subarray(28)), d.final()]);
+      if (!this.key) throw new AbrError('ARTIFACT_KEY_MISSING', 'Artifact is encrypted but no artifact key is configured');
+      try {
+        if (data.subarray(0, 4).equals(MAGIC)) {
+          const d = createDecipheriv('aes-256-gcm', this.key, data.subarray(4, 16));
+          d.setAAD(this.aad(id));
+          d.setAuthTag(data.subarray(16, 32));
+          data = Buffer.concat([d.update(data.subarray(32)), d.final()]);
+        } else {
+          // Format v1 (before per-session keys): iv | tag | ciphertext under the passphrase hash.
+          if (!this.legacyKey) throw new Error('legacy format needs the legacy key');
+          const d = createDecipheriv('aes-256-gcm', this.legacyKey, data.subarray(0, 12));
+          d.setAuthTag(data.subarray(12, 28));
+          data = Buffer.concat([d.update(data.subarray(28)), d.final()]);
+        }
+      } catch {
+        throw new AbrError('ARTIFACT_INTEGRITY', `Artifact ${id} failed authentication: it was modified, moved from another artifact, or the key is wrong`);
+      }
     }
     if (sha256(data) !== meta.sha256) throw new AbrError('ARTIFACT_INTEGRITY', `Artifact ${id} failed its integrity check`);
     return { meta, data };
+  }
+
+  private aad(artifactId: string): Buffer {
+    return Buffer.from(`abr-artifact:${this.sessionId}:${artifactId}`);
   }
 }

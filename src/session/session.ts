@@ -12,6 +12,7 @@ import {
 } from '../contracts/types.js';
 import { CdpPageAdapter } from '../cdp/adapter.js';
 import { ArtifactStore } from '../evidence/artifacts.js';
+import type { ArtifactKey } from '../evidence/keys.js';
 import { Timeline } from '../evidence/timeline.js';
 import { VITALS_INIT, pageFn } from '../observation/inpage.js';
 import type { ApprovalManager } from '../policy/approvals.js';
@@ -188,6 +189,34 @@ const NO_SERVICE_WORKER_INIT = `(() => {
   try { if (navigator.serviceWorker && Object.prototype.hasOwnProperty.call(navigator.serviceWorker, 'register')) delete navigator.serviceWorker.register; } catch {}
 })();`;
 
+/**
+ * Fields masked (painted over) in every screenshot and live-view frame: passwords, payment card
+ * data, one-time codes, and fields whose name/id/autocomplete look secret, plus anything the page
+ * or operator marks with data-abr-mask / data-sensitive. Masking covers form fields; secrets shown
+ * as ordinary page text are not recognised visually (docs/security-model.md, "Artifacts").
+ */
+export const SENSITIVE_MASK_SELECTORS = [
+  'input[type=password]',
+  'input[autocomplete^="cc-" i]',
+  'input[autocomplete="one-time-code" i]',
+  'input[autocomplete="current-password" i]',
+  'input[autocomplete="new-password" i]',
+  'input[name*="card" i]',
+  'input[id*="card" i]',
+  'input[name*="cvv" i]',
+  'input[name*="cvc" i]',
+  'input[id*="cvv" i]',
+  'input[id*="cvc" i]',
+  'input[name*="otp" i]',
+  'input[name*="ssn" i]',
+  'input[name*="iban" i]',
+  'input[name*="secret" i]',
+  'input[name*="token" i]',
+  'input[name*="pin" i]:not([name*="ping" i]):not([name*="pinned" i])',
+  '[data-abr-mask]',
+  '[data-sensitive]',
+].join(', ');
+
 function browserGuardsDisabled(): boolean {
   return process.env.ABR_ENABLE_TEST_HOOKS === '1' && process.env.ABR_TEST_DISABLE_BROWSER_GUARDS === '1';
 }
@@ -224,6 +253,8 @@ export class Session {
   readonly unattributedWrites: HeldWrite[] = [];
   /** Commands running for this session; aborted (process group killed) when the session ends. */
   readonly runningCommands = new Set<AbortController>();
+  /** When the session ended (retention is counted from here). */
+  closedAt?: number;
   inflight = 0;
   traceState = { playwright: false, performance: false };
   closedReason?: string;
@@ -243,6 +274,7 @@ export class Session {
     readonly provider: BrowserProvider,
     readonly approvals: ApprovalManager,
     resolver?: HostResolver,
+    artifactKey?: ArtifactKey,
   ) {
     this.taskId = opts.task_id || newId('task');
     this.label = opts.label;
@@ -260,7 +292,7 @@ export class Session {
     this.dirs = { root, artifacts: join(root, 'artifacts'), uploads: join(root, 'uploads'), downloads: join(root, 'downloads') };
     for (const d of Object.values(this.dirs)) mkdirSync(d, { recursive: true, mode: 0o700 });
     this.timeline = new Timeline(this.id, join(root, 'events.jsonl'));
-    this.artifacts = new ArtifactStore(this.dirs.artifacts, this.id, opts.policy.max_artifact_bytes);
+    this.artifacts = new ArtifactStore(this.dirs.artifacts, this.id, opts.policy.max_artifact_bytes, artifactKey);
     this.criteria = (opts.acceptance_criteria ?? []).map((text, i) => ({ id: `c${i + 1}`, text, status: 'NOT TESTED', evidence_refs: [] }));
   }
 
@@ -396,6 +428,7 @@ export class Session {
     if (this.state === 'closed' || this.state === 'cancelled' || this.state === 'expired') return;
     this.state = reason;
     this.closedReason = reason;
+    this.closedAt = Date.now();
     this.approvals.expireSession(this.id);
     for (const ac of this.runningCommands) ac.abort();
     this.timeline.append('session_closed', { reason, actions: this.actionsCount, artifacts: this.artifacts.list().length });
@@ -903,13 +936,13 @@ export class Session {
     return (await tab.page.evaluate(pageFn('pageState') as () => Record<string, unknown>)) as Record<string, unknown>;
   }
 
-  /** Capture a screenshot as an immutable artifact. Password fields are masked. */
+  /** Capture a screenshot as an immutable artifact. Sensitive fields (SENSITIVE_MASK_SELECTORS) are masked. */
   async screenshot(
     tab: TabState,
     opts: { kind: 'viewport' | 'full_page' | 'element'; element?: import('playwright').ElementHandle | import('playwright').Locator; action_id?: string; observation_id?: string; mask_selectors?: string[] },
   ): Promise<ArtifactMeta> {
     const page = tab.page;
-    const mask = [page.locator('input[type=password]'), ...(opts.mask_selectors ?? []).map((s) => page.locator(s))];
+    const mask = [page.locator(SENSITIVE_MASK_SELECTORS), ...(opts.mask_selectors ?? []).map((s) => page.locator(s))];
     let buf: Buffer;
     if (opts.kind === 'element' && opts.element) {
       buf = await opts.element.screenshot({ mask, timeout: this.policy.config.action_timeout_ms });
@@ -925,7 +958,7 @@ export class Session {
       url: this.redactor.url(page.url()),
       action_id: opts.action_id,
       observation_id: opts.observation_id,
-      redaction: ['password_inputs_masked', ...(opts.mask_selectors?.length ? ['custom_mask'] : [])],
+      redaction: ['sensitive_fields_masked', ...(opts.mask_selectors?.length ? ['custom_mask'] : [])],
       visual:
         opts.kind === 'viewport'
           ? {
@@ -981,6 +1014,7 @@ export class Session {
       egress: { enforced_by: 'per-session proxy', ...this.egress.stats },
       chromium_sandbox: !!this.opts.chromium_sandbox,
       write_guard: { mode: this.writeGuardMode, unattributed_blocked: this.unattributedWrites.length },
+      artifacts_encrypted: this.artifacts.encrypted,
       tabs,
       active_tab_id: this.activeTabId,
       counters: {

@@ -7,7 +7,7 @@ import { randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import { z } from 'zod';
 import { AbrError } from '../contracts/types.js';
 import { mayAccess, type BrowserService } from '../service/service.js';
-import type { Session } from '../session/session.js';
+import { SENSITIVE_MASK_SELECTORS, type Session } from '../session/session.js';
 import { logger } from '../util/log.js';
 import { CONSOLE_HTML } from './console.js';
 
@@ -256,7 +256,7 @@ export function createHttpServer(service: BrowserService, tokens: Tokens, opts: 
           // Live view frames are not stored as artifacts.
           try {
             s.ensureUsable('read');
-            const buf = await s.activeTab().page.screenshot({ mask: [s.activeTab().page.locator('input[type=password]')], timeout: 3000 });
+            const buf = await s.activeTab().page.screenshot({ mask: [s.activeTab().page.locator(SENSITIVE_MASK_SELECTORS)], timeout: 3000 });
             res.writeHead(200, { 'content-type': 'image/png', 'cache-control': 'no-store' });
             return res.end(buf);
           } catch (e) {

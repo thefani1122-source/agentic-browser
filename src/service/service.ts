@@ -459,7 +459,7 @@ export class BrowserService {
       name: 'browser_screenshot',
       title: 'Screenshot',
       description:
-        'Capture a viewport, full_page or element screenshot as an immutable artifact (password inputs masked; extra CSS masks optional). Returns artifact_id, sha256 and, by default, the image inline. ' +
+        'Capture a viewport, full_page or element screenshot as an immutable artifact (password, payment-card, one-time-code and other sensitive fields masked; extra CSS masks optional). Returns artifact_id, sha256 and, by default, the image inline. ' +
         'A viewport screenshot_id is what coordinate actions must reference. Read-only. Safe to retry.',
       schema: z.object({
         ...sid,

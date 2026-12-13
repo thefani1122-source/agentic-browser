@@ -8,6 +8,7 @@ import { PlaywrightProvider } from '../provider/playwright.js';
 import type { BrowserProvider, EngineName } from '../provider/types.js';
 import { logger } from '../util/log.js';
 import type { CommandSpec } from '../integrations/command-runner.js';
+import { loadArtifactKey, type ArtifactKey } from '../evidence/keys.js';
 import { Session, type SessionCreateOptions, type WriteGuardMode } from './session.js';
 
 /** Operator-controlled server configuration. Agents can request less, never more. */
@@ -92,6 +93,8 @@ export class SessionManager {
   readonly approvals = new ApprovalManager();
   readonly grants = new Map<string, TaskGrant>();
   readonly resolver: HostResolver;
+  /** Loaded once at startup; undefined means artifacts are stored unencrypted (reported). */
+  readonly artifactKey?: ArtifactKey;
   readonly network: ServerNetworkPolicy;
   private sweeper?: NodeJS.Timeout;
 
@@ -107,6 +110,7 @@ export class SessionManager {
     };
     // Refuse to start with an unsafe or contradictory network configuration.
     validateServerNetwork(this.network, config.test_origins);
+    this.artifactKey = loadArtifactKey({ dataDir: config.data_dir });
     this.resolver = config.dns_servers?.length ? new ServerResolver(config.dns_servers) : new SystemResolver();
     this.sweepRetention();
     this.sweeper = setInterval(() => this.sweepRetention(), 60 * 60 * 1000);
@@ -183,7 +187,7 @@ export class SessionManager {
       write_guard: this.config.write_guard ?? 'actions',
       owner: req.owner,
     };
-    const session = new Session(opts, this.config.data_dir, this.provider, this.approvals, this.resolver);
+    const session = new Session(opts, this.config.data_dir, this.provider, this.approvals, this.resolver, this.artifactKey);
     this.sessions.set(session.id, session);
     try {
       await session.start(this.config.allow_cdp_connect);
@@ -241,6 +245,19 @@ export class SessionManager {
     if (!existsSync(dir)) return 0;
     const cutoff = Date.now() - this.config.retention_hours * 3600_000;
     let removed = 0;
+    // Ended sessions are evicted and their data deleted once past retention. (Before, every session
+    // ever created stayed in memory and was skipped here, so nothing of a closed session was deleted
+    // while the server ran.)
+    for (const [id, s] of this.sessions) {
+      if (s.closedAt === undefined || s.closedAt >= cutoff) continue;
+      this.sessions.delete(id);
+      try {
+        rmSync(join(dir, id), { recursive: true, force: true });
+        removed++;
+      } catch {
+        /* ignore */
+      }
+    }
     for (const name of readdirSync(dir)) {
       if (this.sessions.has(name)) continue;
       const p = join(dir, name);
