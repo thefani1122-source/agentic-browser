@@ -18,6 +18,21 @@ export interface ToolResult<T = Record<string, unknown>> {
   images?: ToolOutput['images'];
 }
 
+/**
+ * One entry of GET /v1/tools. Every field here is sent by the server on every
+ * tool (see ToolDef in ../service/service.ts, where title and annotations are
+ * both required), so none of them is optional. input_schema is the tool's Zod
+ * schema converted to JSON Schema: it is the only place the argument shapes
+ * are published, so it is what a caller reads before building an input.
+ */
+export interface ToolDescriptor {
+  name: string;
+  title: string;
+  description: string;
+  annotations: { readOnlyHint?: boolean; destructiveHint?: boolean; idempotentHint?: boolean; openWorldHint?: boolean };
+  input_schema: unknown;
+}
+
 export class AbrClient {
   constructor(
     readonly baseUrl: string,
@@ -39,8 +54,8 @@ export class AbrClient {
     return (await (await this.req('POST', `/v1/tools/${tool}`, input)).json()) as ToolResult<T>;
   }
 
-  async tools(): Promise<Array<{ name: string; description: string; input_schema: unknown }>> {
-    return ((await (await this.req('GET', '/v1/tools')).json()) as { tools: Array<{ name: string; description: string; input_schema: unknown }> }).tools;
+  async tools(): Promise<ToolDescriptor[]> {
+    return ((await (await this.req('GET', '/v1/tools')).json()) as { tools: ToolDescriptor[] }).tools;
   }
 
   // ---- typed conveniences

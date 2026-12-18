@@ -114,6 +114,40 @@ test('REST + SSE via the TypeScript SDK; operator-only endpoints; CLI', async ()
     const called = JSON.parse((await cli(['call', 'browser_observe', JSON.stringify({ session_id: sid, mode: 'summary' })])).stdout);
     assert.equal(called.data.status, 'success');
     await assert.rejects(cli(['approvals']), /403/, 'CLI with the agent token cannot list approvals');
+
+    // `abr tools` promises JSON schemas in the help text, and the schema is the
+    // only published description of each tool's arguments. Asserting that the
+    // field is present AND non-trivial: a printout of names and descriptions
+    // alone sends a caller guessing at the input shape.
+    const listed = JSON.parse((await cli(['tools'])).stdout);
+    assert.equal(listed.length, svc.list().length, 'every registered tool is listed');
+    for (const entry of listed) {
+      assert.ok(entry.input_schema && typeof entry.input_schema === 'object', `${entry.name} is listed with its schema`);
+      assert.ok(Object.keys((entry.input_schema as any).properties ?? {}).length > 0, `${entry.name}'s schema names its arguments`);
+      for (const field of ['name', 'title', 'description', 'annotations']) {
+        assert.ok(field in entry, `${entry.name} is listed with ${field}, as GET /v1/tools sends it`);
+      }
+    }
+    // One tool by name, because one schema is the common case, and a name that
+    // is not a tool has to say which names are.
+    const one = JSON.parse((await cli(['tools', 'browser_act'])).stdout);
+    assert.equal(one.name, 'browser_act');
+    assert.equal((one.input_schema as any).properties.expect.type, 'array', "browser_act's expect is published as an array");
+    const miss = await cli(['tools', 'browser_not_a_tool']).then(() => null, (e: any) => e);
+    assert.ok(miss, 'an unknown tool name fails');
+    assert.match(String(miss.stderr), /browser_act/, 'and the failure lists the names that do exist');
+
+    // The loop above reads JSON.parse output, which is `any`, so it proves the
+    // fields ARRIVE but cannot hold the declared row type to them. This reads
+    // the same rows through the typed SDK call and destructures every field, so
+    // a ToolDescriptor narrower than GET /v1/tools stops compiling.
+    for (const { name, title, description, annotations, input_schema } of await agent.tools()) {
+      assert.equal(typeof name, 'string');
+      assert.equal(typeof title, 'string', `${name} has a title`);
+      assert.equal(typeof description, 'string', `${name} has a description`);
+      assert.equal(typeof annotations, 'object', `${name} has annotations`);
+      assert.ok(input_schema && typeof input_schema === 'object', `${name} has a schema`);
+    }
     await agent.close(sid);
   } finally {
     server.close();

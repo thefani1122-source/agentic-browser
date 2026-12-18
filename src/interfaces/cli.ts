@@ -19,7 +19,7 @@ Server commands
   abr doctor                                                       check which browser engines can launch
 
 Client commands (talk to a running 'abr serve'; --url/ABR_URL, --token/ABR_TOKEN)
-  abr tools                         list tools with JSON schemas
+  abr tools [name]                  list tools with JSON schemas, or just one tool's
   abr call <tool> [json|@file]      call one tool, print the JSON result
   abr sessions                      list sessions
   abr approvals                     list pending approvals          (operator token)
@@ -169,8 +169,19 @@ async function main(): Promise<void> {
       if (!Object.values(engines).some((e) => e.available)) process.exitCode = 1;
       return;
     }
-    case 'tools':
-      return out((await client().tools()).map((t) => ({ name: t.name, description: t.description })));
+    case 'tools': {
+      // The schemas are the point of this command: they are the only published
+      // description of each tool's arguments, and a caller that cannot read
+      // them has to guess the shape. This used to print name and description
+      // only, which made the help text above a false promise. One tool's
+      // schema is the common case, so a name narrows the list.
+      const all = await client().tools();
+      const wanted = positionals[1];
+      if (!wanted) return out(all);
+      const match = all.find((t) => t.name === wanted);
+      if (!match) fail(`no tool '${wanted}'. available: ${all.map((t) => t.name).join(', ')}`);
+      return out(match);
+    }
     case 'call': {
       const tool = positionals[1] ?? fail('usage: abr call <tool> [json|@file]');
       const raw = positionals[2] ?? '{}';
