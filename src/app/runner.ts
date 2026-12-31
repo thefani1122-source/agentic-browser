@@ -17,6 +17,11 @@ export interface AppConfig {
   start?: string[];
   /** Files another process writes its log to. */
   logs?: string[];
+  /**
+   * The environment the start commands run with, whole. Default: this process's. A host that holds
+   * credentials of its own (a model key, say) passes a copy without them, so the app never sees them.
+   */
+  env?: NodeJS.ProcessEnv;
 }
 
 const ANSI = /\u001b\[[0-9;?]*[A-Za-z]/g;
@@ -75,7 +80,7 @@ export class AppRunner {
     this.children = [];
     for (const cmd of cmds) {
       // The command is the operator's (or the project's own script), never the agent's or a page's.
-      const child = spawn(cmd, { cwd: this.config.dir, shell: true, detached: process.platform !== 'win32', stdio: ['ignore', 'pipe', 'pipe'], env: { ...process.env, BROWSER: 'none', FORCE_COLOR: '0' } });
+      const child = spawn(cmd, { cwd: this.config.dir, shell: true, detached: process.platform !== 'win32', stdio: ['ignore', 'pipe', 'pipe'], env: { ...(this.config.env ?? process.env), BROWSER: 'none', FORCE_COLOR: '0' } });
       const entry: (typeof this.children)[number] = { cmd, child };
       this.children.push(entry);
       const from = cmds.length > 1 ? cmd : 'server';
