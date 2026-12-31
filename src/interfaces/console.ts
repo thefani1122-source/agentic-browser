@@ -76,11 +76,25 @@ function select(s) {
   selected = s.session_id; document.getElementById('sel-title').textContent = s.label || s.task_id;
   var tl = document.getElementById('timeline'); tl.textContent = '';
   if (es) es.close();
-  es = new EventSource('/v1/sessions/' + s.session_id + '/stream?token=' + encodeURIComponent(token));
-  es.onmessage = function (m) { var e = JSON.parse(m.data); tl.textContent += '#' + e.seq + ' ' + e.type + ' ' + JSON.stringify(e.data).slice(0, 160) + '\n'; tl.scrollTop = tl.scrollHeight; };
+  // Long-lived tokens never go into URLs: EventSource and <img> get short-lived, session-bound tickets.
+  var ticket = function (kind) { return api('/v1/sessions/' + s.session_id + '/tickets', { method: 'POST', body: JSON.stringify({ kind: kind }) }); };
+  var lastSeq = 0;
+  var openStream = function () {
+    ticket('stream').then(function (t) {
+      if (selected !== s.session_id) return;
+      es = new EventSource(t.url + '&since=' + lastSeq);
+      es.onmessage = function (m) { var e = JSON.parse(m.data); lastSeq = e.seq; tl.textContent += '#' + e.seq + ' ' + e.type + ' ' + JSON.stringify(e.data).slice(0, 160) + '\n'; tl.scrollTop = tl.scrollHeight; };
+      es.onerror = function () { es.close(); if (selected === s.session_id) setTimeout(openStream, 2000); };
+    }).catch(function () {});
+  };
+  openStream();
   if (liveTimer) clearInterval(liveTimer);
   var img = document.getElementById('live');
-  function tick() { img.src = '/v1/sessions/' + s.session_id + '/live.png?token=' + encodeURIComponent(token) + '&t=' + Date.now(); }
+  var live = null;
+  function tick() {
+    if (live && live.until > Date.now() + 5000) { img.src = live.url + '&t=' + Date.now(); return; }
+    ticket('live').then(function (t) { live = { url: t.url, until: Date.parse(t.expires_at) }; img.src = t.url + '&t=' + Date.now(); }).catch(function () {});
+  }
   tick(); liveTimer = setInterval(tick, 1500);
   refresh();
 }

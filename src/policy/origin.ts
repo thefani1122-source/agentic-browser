@@ -1,19 +1,35 @@
-import { isIP } from 'node:net';
-import { lookup } from 'node:dns/promises';
+import { classifyIp, isIpLiteral, isLocalName } from './ip.js';
+import { SystemResolver, type HostResolver } from './network.js';
 
 /**
- * Origin / network policy (spec §11.3).
+ * Origin evaluator (spec §11.3; docs/security-model.md "Network boundary").
+ *
+ * It evaluates an EFFECTIVE policy: the intersection computed by policy/network.ts from the
+ * server policy, operator task grants and the agent request. It never widens anything itself.
  *
  * allowed_origins entries:
- *   "*"                       any public origin (private/loopback still denied unless listed)
- *   "https://app.example.com" exact origin (scheme + host + port)
- *   "https://*.example.com"   any subdomain (and the apex) on that scheme
- *   "http://127.0.0.1:3000"   explicit local dev endpoint (allows that private origin)
+ *   "*"                       any public origin (never a private, loopback or link-local address)
+ *   "https://app.example.com" exact origin (scheme + host + port); must resolve to public addresses
+ *   "https://*.example.com"   the apex and any subdomain on that scheme/port; public addresses only
+ * private_origins: exact origins the operator granted; only these may reach non-global addresses.
+ *
+ * Decisions are made on the addresses a hostname resolves to (all of them, IPv4 and IPv6), not on
+ * its name. DNS failure is a denial. Cloud metadata addresses are denied unconditionally. Because a
+ * check here and the browser's own connection could see different DNS answers (rebinding), this
+ * check is only the early layer: the per-session egress proxy (network/egress-proxy.ts) resolves,
+ * validates and connects to the validated address itself, so the address contacted is the
+ * address checked.
  */
 export interface OriginPolicyConfig {
   allowed_origins: string[];
-  /** Deny private/loopback/link-local addresses unless the origin is explicitly listed. Default true. */
-  block_private_network: boolean;
+  /**
+   * Exact origins allowed to reach private addresses (operator-granted). When omitted (legacy
+   * callers and unit tests), exact private-syntax entries of allowed_origins are treated as granted:
+   * callers that build policies from agent input must always pass the computed list.
+   */
+  private_origins?: string[];
+  /** Legacy field. Private-network protection can no longer be disabled; the value is ignored. */
+  block_private_network?: boolean;
   /** Subresources (images, scripts, XHR) to non-listed public origins: allowed or denied. Navigations are always checked. */
   subresources: 'allow_public' | 'same_as_navigation';
   /** The user's own machine (localhost, 127.0.0.1, ::1; any port) counts as allowed. For testing apps under development. */
@@ -23,55 +39,29 @@ export interface OriginPolicyConfig {
 export interface OriginDecision {
   allowed: boolean;
   reason: string;
+  /** Validated addresses, when DNS was consulted (connect to these, not to a fresh lookup). */
+  addresses?: string[];
 }
 
-const ALWAYS_DENIED_HOSTS = new Set([
-  '169.254.169.254', // AWS/GCP/Azure/OpenStack metadata
-  'metadata.google.internal',
-  'metadata.goog',
-  '100.100.100.200', // Alibaba metadata
-  'fd00:ec2::254', // AWS IMDS IPv6
-  '[fd00:ec2::254]',
-]);
-
+const METADATA_HOSTS = new Set(['metadata.google.internal', 'metadata.goog', 'metadata', 'instance-data', 'instance-data.ec2.internal']);
 const ALLOWED_SCHEMES = new Set(['http:', 'https:', 'ws:', 'wss:']);
 const PASSIVE_SCHEMES = new Set(['data:', 'blob:', 'about:']);
 
+/** Non-global address (private, loopback, link-local, reserved, multicast, mapped forms of these...). */
 export function isPrivateAddress(ip: string): boolean {
-  const v = isIP(ip);
-  if (v === 4) {
-    const p = ip.split('.').map(Number);
-    return (
-      p[0] === 10 ||
-      p[0] === 127 ||
-      p[0] === 0 ||
-      (p[0] === 169 && p[1] === 254) ||
-      (p[0] === 172 && p[1] >= 16 && p[1] <= 31) ||
-      (p[0] === 192 && p[1] === 168) ||
-      (p[0] === 100 && p[1] >= 64 && p[1] <= 127) ||
-      (p[0] === 198 && (p[1] === 18 || p[1] === 19)) ||
-      p[0] >= 224
-    );
-  }
-  if (v === 6) {
-    const s = ip.toLowerCase();
-    if (s === '::1' || s === '::') return true;
-    if (s.startsWith('fe8') || s.startsWith('fe9') || s.startsWith('fea') || s.startsWith('feb')) return true; // link-local
-    if (s.startsWith('fc') || s.startsWith('fd')) return true; // ULA
-    const mapped = s.match(/^::ffff:(\d+\.\d+\.\d+\.\d+)$/);
-    if (mapped) return isPrivateAddress(mapped[1]);
-    return false;
-  }
-  return false;
+  return !classifyIp(ip).global;
+}
+
+export function hostIsLocalName(host: string): boolean {
+  return isLocalName(host);
 }
 
 function stripBrackets(h: string): string {
   return h.startsWith('[') && h.endsWith(']') ? h.slice(1, -1) : h;
 }
 
-export function hostIsLocalName(host: string): boolean {
-  const h = host.toLowerCase();
-  return h === 'localhost' || h.endsWith('.localhost') || h.endsWith('.local') || h.endsWith('.internal');
+function httpScheme(protocol: string): string {
+  return protocol === 'ws:' ? 'http:' : protocol === 'wss:' ? 'https:' : protocol;
 }
 
 /** Exact-match check of a URL against one allow-list entry. */
@@ -84,10 +74,10 @@ export function matchesOriginEntry(url: URL, entry: string): boolean {
   } catch {
     return false;
   }
-  const scheme = url.protocol === 'ws:' ? 'http:' : url.protocol === 'wss:' ? 'https:' : url.protocol;
-  if (pattern.protocol !== scheme) return false;
+  const scheme = httpScheme(url.protocol);
+  if (httpScheme(pattern.protocol) !== scheme) return false;
   const port = url.port || (scheme === 'https:' ? '443' : '80');
-  const pport = pattern.port || (pattern.protocol === 'https:' ? '443' : '80');
+  const pport = pattern.port || (httpScheme(pattern.protocol) === 'https:' ? '443' : '80');
   if (port !== pport) return false;
   const host = url.hostname.toLowerCase();
   const phost = pattern.hostname.toLowerCase();
@@ -99,19 +89,44 @@ export function matchesOriginEntry(url: URL, entry: string): boolean {
 export function isLoopbackUrl(rawUrl: string): boolean {
   try {
     const host = stripBrackets(new URL(rawUrl).hostname.toLowerCase());
-    return host === 'localhost' || host.endsWith('.localhost') || host === '::1' || (isIP(host) === 4 && host.startsWith('127.'));
+    return host === 'localhost' || host.endsWith('.localhost') || host === '::1' || (isIpLiteral(host) && host.startsWith('127.'));
+  } catch {
+    return false;
+  }
+}
+
+/** Never looked up: whatever a resolver says, these names stay on this machine. */
+function loopbackAddresses(host: string): string[] {
+  return isIpLiteral(host) ? [classifyIp(host).normalized] : ['127.0.0.1', '::1'];
+}
+
+function isExactPrivateSyntax(entry: string): boolean {
+  if (entry === '*' || entry.includes('://*.')) return false;
+  try {
+    const h = stripBrackets(new URL(entry).hostname.toLowerCase());
+    return isIpLiteral(h) ? !classifyIp(h).global : isLocalName(h);
   } catch {
     return false;
   }
 }
 
 export class OriginPolicy {
-  private dnsCache = new Map<string, { privateAddr: boolean; at: number }>();
+  readonly privateOrigins: string[];
 
-  constructor(public readonly config: OriginPolicyConfig) {}
+  constructor(
+    public readonly config: OriginPolicyConfig,
+    readonly resolver: HostResolver = new SystemResolver(),
+  ) {
+    this.privateOrigins = config.private_origins ?? config.allowed_origins.filter(isExactPrivateSyntax);
+  }
 
   isExplicitlyListed(url: URL): boolean {
-    return this.config.allowed_origins.some((e) => matchesOriginEntry(url, e));
+    return this.config.allowed_origins.some((e) => matchesOriginEntry(url, e)) || this.isPrivateGranted(url);
+  }
+
+  /** The URL's origin was granted (by the operator) permission to reach private addresses. */
+  isPrivateGranted(url: URL): boolean {
+    return this.privateOrigins.some((e) => matchesOriginEntry(url, e));
   }
 
   get allowsAnyPublic(): boolean {
@@ -119,8 +134,8 @@ export class OriginPolicy {
   }
 
   /**
-   * Synchronous checks that do not need DNS. Returns undefined when DNS resolution is still needed
-   * to decide (public hostname under a "*" policy with private-network blocking).
+   * Checks that do not need DNS. Returns undefined when the decision depends on what the hostname
+   * resolves to (call check()).
    */
   checkSync(rawUrl: string, kind: 'navigation' | 'subresource'): OriginDecision | undefined {
     let url: URL;
@@ -139,46 +154,73 @@ export class OriginPolicy {
       return { allowed: false, reason: `scheme ${url.protocol} is not allowed by policy` };
     }
     const host = stripBrackets(url.hostname.toLowerCase());
-    if (ALWAYS_DENIED_HOSTS.has(host)) return { allowed: false, reason: 'cloud metadata endpoint is always denied' };
-    if (this.isExplicitlyListed(url)) return { allowed: true, reason: 'origin is on the allow-list' };
-
-    if (this.config.allow_loopback && isLoopbackUrl(rawUrl)) return { allowed: true, reason: 'app on this machine' };
-
-    const privateHost = (isIP(host) && isPrivateAddress(host)) || hostIsLocalName(host);
-    if (privateHost && this.config.block_private_network) {
-      return { allowed: false, reason: `private/loopback address ${host} is not on the allow-list` };
+    if (METADATA_HOSTS.has(host.replace(/\.$/, ''))) return { allowed: false, reason: 'cloud metadata endpoint is always denied' };
+    if (this.config.allow_loopback && isLoopbackUrl(rawUrl)) return { allowed: true, reason: 'app on this machine', addresses: loopbackAddresses(host) };
+    const granted = this.isPrivateGranted(url);
+    const listed = granted || this.config.allowed_origins.some((e) => matchesOriginEntry(url, e));
+    if (!listed && !this.allowsAnyPublic && (kind === 'navigation' || this.config.subresources === 'same_as_navigation')) {
+      return { allowed: false, reason: `origin ${url.origin} is not on the allow-list` };
     }
-    if (!this.allowsAnyPublic) {
-      if (kind === 'navigation' || this.config.subresources === 'same_as_navigation') {
-        return { allowed: false, reason: `origin ${url.origin} is not on the allow-list` };
-      }
-      // Subresource to an unlisted origin while subresources: allow_public — still must be public.
+    if (isIpLiteral(host)) {
+      const c = classifyIp(host);
+      if (c.metadata) return { allowed: false, reason: 'cloud metadata endpoint is always denied' };
+      if (c.global) return { allowed: true, reason: listed ? 'origin is on the allow-list (public address)' : 'public IP address', addresses: [c.normalized] };
+      if (granted) return { allowed: true, reason: 'operator-granted private origin', addresses: [c.normalized] };
+      return { allowed: false, reason: `non-public address ${c.normalized} (${c.embedded ? `${c.range} of ${c.embedded.normalized} ${c.embedded.range}` : c.range}) is not granted by the operator` };
     }
-    if (isIP(host)) return { allowed: true, reason: 'public IP literal' };
-    if (!this.config.block_private_network) return { allowed: true, reason: 'private network blocking disabled' };
-    return undefined; // needs DNS
+    if (isLocalName(host) && !granted) {
+      return { allowed: false, reason: `local name ${host} is not granted by the operator` };
+    }
+    return undefined; // depends on DNS
   }
 
-  /** Full check including DNS resolution of hostnames (mitigates hostnames that point at private ranges). */
+  /** Full check: resolves the hostname and validates every address (fail closed). */
   async check(rawUrl: string, kind: 'navigation' | 'subresource'): Promise<OriginDecision> {
     const sync = this.checkSync(rawUrl, kind);
     if (sync) return sync;
-    const host = new URL(rawUrl).hostname.toLowerCase();
-    const cached = this.dnsCache.get(host);
-    let privateAddr: boolean;
-    if (cached && Date.now() - cached.at < 60_000) {
-      privateAddr = cached.privateAddr;
-    } else {
-      try {
-        const addrs = await lookup(host, { all: true });
-        privateAddr = addrs.some((a) => isPrivateAddress(a.address) || ALWAYS_DENIED_HOSTS.has(a.address));
-      } catch {
-        // Unresolvable here; the browser will fail the request itself. Do not block on our own DNS failure.
-        privateAddr = false;
-      }
-      this.dnsCache.set(host, { privateAddr, at: Date.now() });
+    const url = new URL(rawUrl);
+    return this.checkResolved(stripBrackets(url.hostname.toLowerCase()), this.isPrivateGranted(url));
+  }
+
+  /** Resolve `host` (no cache) and require every address to be global unless `granted`. */
+  async checkResolved(host: string, granted: boolean): Promise<OriginDecision> {
+    let addrs: string[];
+    try {
+      addrs = await this.resolver.resolve(host);
+    } catch (e) {
+      return { allowed: false, reason: `DNS resolution of ${host} failed (fail closed): ${(e as Error).message}` };
     }
-    if (privateAddr) return { allowed: false, reason: `${host} resolves to a private address` };
-    return { allowed: true, reason: 'public origin' };
+    const classes = addrs.map((a) => classifyIp(a));
+    const meta = classes.find((c) => c.metadata);
+    if (meta) return { allowed: false, reason: `${host} resolves to cloud metadata address ${meta.normalized}` };
+    const bad = classes.find((c) => !c.global);
+    if (bad && !granted) return { allowed: false, reason: `${host} resolves to non-public address ${bad.normalized} (${bad.range}); only operator-granted origins may reach private addresses` };
+    return { allowed: true, reason: granted ? 'operator-granted origin' : 'public origin', addresses: classes.map((c) => c.normalized) };
+  }
+
+  /**
+   * Decision for a raw TCP destination as seen by the egress proxy (CONNECT host:port, or the
+   * host of an absolute-form HTTP request). The proxy cannot tell a navigation from a subresource
+   * inside a TLS tunnel, so it enforces the address boundary exactly and the origin boundary at the
+   * coarsest level the policy allows (the route layer enforces the finer navigation rules).
+   */
+  async checkDestination(host: string, port: number, schemes: Array<'http:' | 'https:'>): Promise<OriginDecision> {
+    const h = stripBrackets(host.toLowerCase());
+    const urls = schemes.map((s) => new URL(`${s}//${isIpLiteral(h) && h.includes(':') ? `[${h}]` : h}:${port}/`));
+    if (this.config.allow_loopback && isLoopbackUrl(urls[0].href)) return { allowed: true, reason: 'app on this machine', addresses: loopbackAddresses(h) };
+    const granted = urls.some((u) => this.isPrivateGranted(u));
+    const listed = granted || urls.some((u) => this.config.allowed_origins.some((e) => matchesOriginEntry(u, e)));
+    if (!listed && !this.allowsAnyPublic && this.config.subresources === 'same_as_navigation') {
+      return { allowed: false, reason: `${h}:${port} is not on the allow-list` };
+    }
+    if (METADATA_HOSTS.has(h.replace(/\.$/, ''))) return { allowed: false, reason: 'cloud metadata endpoint is always denied' };
+    if (isIpLiteral(h)) {
+      const c = classifyIp(h);
+      if (c.metadata) return { allowed: false, reason: 'cloud metadata endpoint is always denied' };
+      if (!c.global && !granted) return { allowed: false, reason: `non-public address ${c.normalized} (${c.range}) is not granted by the operator` };
+      return { allowed: true, reason: c.global ? 'public address' : 'operator-granted private origin', addresses: [c.normalized] };
+    }
+    if (isLocalName(h) && !granted) return { allowed: false, reason: `local name ${h} is not granted by the operator` };
+    return this.checkResolved(h, granted);
   }
 }

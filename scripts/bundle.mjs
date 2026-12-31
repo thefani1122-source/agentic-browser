@@ -13,7 +13,7 @@ const r = await build({
   target: 'node22',
   minify: true,
   legalComments: 'none',
-  external: ['playwright', 'playwright/package.json'],
+  external: ['playwright', 'playwright/package.json', 'pg-native'],
   banner: { js: "import { createRequire as __cr } from 'node:module';\nconst require = __cr(import.meta.url);" },
   write: false,
 });

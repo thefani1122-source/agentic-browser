@@ -149,7 +149,7 @@ describe('agent tools', () => {
     // Any address that is not this machine's loopback counts as a real website.
     const url = `http://${ip}:4477`;
     const server = spawn(process.execPath, ['server.mjs'], { cwd: dir, env: { ...process.env, HOST: ip, PORT: '4477' }, stdio: ['ignore', 'pipe', 'inherit'] });
-    const site = browser({ default_allowed_origins: [url] });
+    const site = browser({ default_allowed_origins: [url], private_origins: [url] });
     try {
       await once(server.stdout!, 'data');
       const asked: string[] = [];

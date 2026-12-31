@@ -1,0 +1,73 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    env:
+      PLAYWRIGHT_BROWSERS_PATH: ${{ github.workspace }}/.pw-browsers
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install dependencies (lockfile)
+        run: npm ci
+
+      - name: Install Chromium
+        run: npx playwright install --with-deps chromium
+
+      # Ubuntu 24.04 restricts unprivileged user namespaces through AppArmor, which Chromium's sandbox
+      # needs. Allow them so the isolation test verifies the real sandbox instead of being skipped.
+      - name: Allow unprivileged user namespaces (Chromium sandbox)
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
+
+      - name: Typecheck
+        run: npm run typecheck
+
+      - name: Plugin bundle is up to date
+        run: npm run bundle -- --check
+
+      - name: Unit tests
+        run: npm run test:unit
+
+      - name: Integration tests (real Chromium)
+        run: npm run test:integration
+
+      - name: Security tests (real Chromium, adversarial)
+        run: npm run test:security
+
+      # The run_as test needs root and a separate unprivileged user; it is skipped in the step above.
+      # Run it here as root and fail if anything is skipped, so it cannot pass silently.
+      - name: Security tests needing root (run_as to a separate uid)
+        run: |
+          set -o pipefail
+          sudo useradd --system --no-create-home --shell /usr/sbin/nologin abrtest
+          sudo -E env "PATH=$PATH" node --import tsx --test --test-timeout=300000 tests/security/commands.test.ts | tee "$RUNNER_TEMP/commands-root.tap"
+          grep -q '^# fail 0$' "$RUNNER_TEMP/commands-root.tap"
+          grep -q '^# skipped 0$' "$RUNNER_TEMP/commands-root.tap"
+
+      - name: Build
+        run: npm run build
+
+      - name: Security checks
+        run: bash scripts/security-checks.sh
+
+      - name: Isolation report (informational)
+        if: always()
+        run: node dist/src/interfaces/cli.js doctor --isolation --chromium-sandbox --data-dir "$RUNNER_TEMP/abr-data" || true

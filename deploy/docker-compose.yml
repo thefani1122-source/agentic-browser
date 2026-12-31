@@ -1,0 +1,50 @@
+# ABR behind a TLS-terminating proxy. NOT TESTED in this repository's CI (no Docker daemon was
+# available while it was written); `abr doctor --isolation` inside the container is the check.
+services:
+  abr:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+    user: abr
+    read_only: true
+    tmpfs:
+      - /tmp:size=512m
+    security_opt:
+      - no-new-privileges:true
+    cap_drop: [ALL]
+    mem_limit: 4g
+    memswap_limit: 4g
+    cpus: 2
+    pids_limit: 1024
+    volumes:
+      - abr-data:/var/lib/abr
+    secrets:
+      - source: artifact_key
+        target: /run/secrets/artifact.key
+        mode: 0400
+    expose: ["8787"]
+    networks: [internal, egress]
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:8787/healthz',{headers:{'x-forwarded-proto':'https'}}).then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 30s
+      timeout: 5s
+
+  # Any TLS terminator works; it must set X-Forwarded-Proto: https and must be the only path in.
+  proxy:
+    image: caddy:2
+    ports: ["443:443"]
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+    networks: [internal, egress]
+
+volumes:
+  abr-data:
+
+secrets:
+  artifact_key:
+    file: /etc/abr/artifact.key
+
+networks:
+  internal:
+    internal: true
+  egress: {}
