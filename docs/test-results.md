@@ -1,5 +1,49 @@
 # Test results and known limitations
 
+## Agent tools (0.2.0, 2026-12-31)
+
+Unit 24/24, integration 41/41 (13 of them new: `tests/integration/agent.test.ts`, one bug per button).
+
+**Can a model find the bugs with it?** The same small model, the same prompt ("try every button, say what is broken
+and why"), a shop page with 8 bugs behind its buttons. Three runs each, **without access to the code**:
+
+| | ABR | Playwright MCP 0.0.88 |
+|---|---|---|
+| Runs that found the error inside a `200` ("Settings saved", but permission denied) | 3 of 3 | 0 of 3 (all: "works") |
+| Runs that found why "Load products" shows nothing | 3 of 3 | 0 of 3 |
+| The other 6 bugs | 3 of 3 | 3 of 3 noticed; cause of the refund crash 0 of 3 |
+| Input tokens, all turns | 313,000–331,000 | 493,000–1,235,000 |
+| Turns | 26–28 | 39–66 |
+| Cost per run | $0.007–0.011 | $0.016–0.027 |
+
+**With access to the code** (two runs each on that page, and on a React + Express app): both found every bug. ABR took
+23–25 turns on the page against 39–46, about half the cost. On the React app one ABR run had no browser at all: a dev server left
+over from the runs before held the port, and `open` did not say so. It does now.
+
+How far this carries: the page was written together with the tool, so its bugs are of the kinds the tool looks for;
+the apps are small; the runs are few. It has not been measured whether an agent *builds* better software with it.
+
+| Characters | ABR 0.1 (26 tools) | ABR 0.2 | Playwright MCP |
+|---|---|---|---|
+| Tool definitions | 50,176 | 4,352 | 21,857 |
+| First view of the page | 6,259 | 586 | 906 |
+| Reply to one click | 877–1,448 | 81–762 | 489–632 |
+
+A click on a page with an open event stream took 1.24 s in 0.1 and takes 0.25–0.4 s now. A 4 s request, "pending" in 0.1, is
+waited for (up to 10 s).
+
+Tried by hand on Vite + React + Express, Next.js 16 and Flask: caller, handler and crash line were right in all three.
+
+**Known limits**
+
+- Source lines need source maps (dev servers have them) and the project directory.
+- Handlers are found by the path in the code or in the file name. A path put together at run time is not found.
+- A page that only claims something ("Message sent", and no request) is reported as "no request was sent", not as a problem.
+- A wrong total, a wrong price, a bad layout: nothing here knows what is right. Use `check`, or a screenshot.
+- "Has no click handler" is only said for the main page, not inside frames. Cross-origin frames were not tried with the six tools.
+
+## The 26 tools
+
 ## Environment of the recorded run
 
 - Linux container, Node v22.23.5, Playwright 1.63.0, **Chromium 158.0.8127.88 (headless)**

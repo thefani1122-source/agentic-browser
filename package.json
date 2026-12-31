@@ -1,6 +1,6 @@
 {
   "name": "agentic-browser-runtime",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "AI-native agentic browser runtime: observation, actions, diagnostics, evidence, policy. Model-agnostic (MCP, REST, CLI, TypeScript SDK).",
   "main": "dist/src/index.js",
   "scripts": {
@@ -9,8 +9,9 @@
     "abr": "tsx src/interfaces/cli.ts",
     "testapp": "tsx testapp/server.ts",
     "test:unit": "node --import tsx --test tests/unit/*.test.ts",
-    "test:integration": "node --import tsx --test --test-concurrency=1 --test-timeout=120000 tests/integration/*.test.ts",
-    "test": "npm run test:unit && npm run test:integration"
+    "test:integration": "node --import tsx --test --test-concurrency=2 --test-timeout=120000 tests/integration/*.test.ts",
+    "test": "npm run test:unit && npm run test:integration",
+    "bundle": "node scripts/bundle.mjs"
   },
   "license": "UNLICENSED",
   "dependencies": {
@@ -20,6 +21,7 @@
   },
   "devDependencies": {
     "@types/node": "^22.20.8",
+    "esbuild": "^0.28.2",
     "tsx": "^4.23.15",
     "typescript": "5.9"
   },
@@ -29,7 +31,7 @@
   },
   "types": "dist/src/index.d.ts",
   "engines": {
-    "node": ">=20"
+    "node": ">=22"
   },
   "private": true
 }

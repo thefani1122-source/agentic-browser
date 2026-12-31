@@ -1,7 +1,7 @@
 import { mkdirSync, readFileSync, statSync, unlinkSync } from 'node:fs';
 import { basename, join } from 'node:path';
 import type { BrowserContext, BrowserContextOptions, ConsoleMessage, Dialog, Download, Frame, Page, Request, Route, WebSocketRoute } from 'playwright';
-import { devices } from 'playwright';
+import { playwright } from '../provider/load.js';
 import {
   AbrError,
   type AcceptanceCriterion,
@@ -15,6 +15,7 @@ import { ArtifactStore } from '../evidence/artifacts.js';
 import { Timeline } from '../evidence/timeline.js';
 import { VITALS_INIT, pageFn } from '../observation/inpage.js';
 import type { ApprovalManager } from '../policy/approvals.js';
+import { isLoopbackUrl } from '../policy/origin.js';
 import { SessionPolicy, type SessionPolicyConfig } from '../policy/policy.js';
 import { Redactor, type RedactionOptions } from '../policy/redact.js';
 import type { BrowserHandle, BrowserProvider, EngineName } from '../provider/types.js';
@@ -67,6 +68,8 @@ export interface TabState {
 
 export interface NetworkRecord {
   request_id: string;
+  /** 1, 2, 3… in this session: the short name used in agent replies. */
+  n: number;
   seq: number;
   tab_id: string;
   frame_url?: string;
@@ -92,6 +95,21 @@ export interface NetworkRecord {
   request_body?: string;
   response_body?: string;
   body_note?: string;
+  /** Set once the body was read (or found unreadable); `finished` comes a moment earlier. */
+  complete?: boolean;
+  /** Where the page sent it from: call frames, innermost first. */
+  initiator?: Array<{ url: string; line: number; column: number; fn: string }>;
+}
+
+/** One WebSocket or server-sent-events message. */
+export interface MessageRecord {
+  seq: number;
+  ts: string;
+  channel: 'websocket' | 'sse';
+  direction: 'sent' | 'received';
+  url: string;
+  data: string;
+  action_id?: string;
 }
 
 export interface ConsoleRecord {
@@ -121,6 +139,8 @@ export interface SessionCreateOptions {
   start_url?: string;
   label?: string;
   connect_endpoint?: string;
+  /** Extra scripts that run in every document before the page's own. */
+  init_scripts?: string[];
 }
 
 const MAX_RECORDS = 3000;
@@ -145,6 +165,7 @@ export class Session {
   activeTabId = '';
   network: NetworkRecord[] = [];
   consoleLog: ConsoleRecord[] = [];
+  messages: MessageRecord[] = [];
   evidence: EvidenceItem[] = [];
   criteria: AcceptanceCriterion[] = [];
   lifecycle: Array<{ tab_id: string; name: string; frame: string; seq: number }> = [];
@@ -152,6 +173,7 @@ export class Session {
   observationsCount = 0;
   currentActionId?: string;
   inflight = 0;
+  private requestCount = 0;
   traceState = { playwright: false, performance: false };
   closedReason?: string;
   label?: string;
@@ -160,6 +182,7 @@ export class Session {
   /** Redirect hops blocked by the CDP interceptor, by URL (they have no Route object). */
   private redirectBlocks = new Map<string, string>();
   private contextOptions!: BrowserContextOptions;
+  private initiators: Array<{ url: string; method: string; stack: NonNullable<NetworkRecord['initiator']> }> = [];
 
   constructor(
     readonly opts: SessionCreateOptions,
@@ -213,7 +236,7 @@ export class Session {
   }
 
   private async openContext(): Promise<void> {
-    const deviceDesc = this.opts.device ? devices[this.opts.device] : undefined;
+    const deviceDesc = this.opts.device ? (await playwright()).devices[this.opts.device] : undefined;
     if (this.opts.device && !deviceDesc) throw new AbrError('INVALID_INPUT', `Unknown device "${this.opts.device}". Use a Playwright device name such as "iPhone 13" or "Pixel 7".`);
     this.contextOptions = {
       ...(deviceDesc ?? {}),
@@ -231,6 +254,7 @@ export class Session {
     const ctx = await this.provider.createContext(this.browser, this.contextOptions);
     this.context = ctx.context;
     await this.context.addInitScript({ content: VITALS_INIT });
+    for (const content of this.opts.init_scripts ?? []) await this.context.addInitScript({ content });
     await this.context.route('**/*', (route) => this.onRoute(route));
     await this.context.routeWebSocket(/.*/, (ws) => this.onWebSocket(ws));
     this.context.on('page', (page) => {
@@ -447,6 +471,19 @@ export class Session {
             if (this.redirectBlocks.size > 200) this.redirectBlocks.delete(this.redirectBlocks.keys().next().value!);
             this.timeline.append('policy_block', { url: this.redactor.url(url), kind: 'redirect', reason, redirected: true }, { tab_id: tab.id, action_id: this.currentActionId });
           },
+          onInitiator: (url, method, stack) => {
+            const redacted = this.redactor.url(url);
+            for (let i = this.network.length - 1; i >= 0 && i > this.network.length - 60; i--) {
+              const r = this.network[i];
+              if (r.initiator || r.method !== method || r.url !== redacted) continue;
+              r.initiator = stack;
+              return;
+            }
+            // The protocol event can come before Playwright's.
+            this.initiators.push({ url: redacted, method, stack });
+            if (this.initiators.length > 100) this.initiators.shift();
+          },
+          onServerEvent: (url, data) => this.pushMessage('sse', 'received', url, data),
           onLifecycle: (e) => {
             if (['DOMContentLoaded', 'load', 'networkIdle', 'firstContentfulPaint', 'firstMeaningfulPaint', 'init'].includes(e.name)) {
               this.lifecycle.push({ tab_id: tab.id, name: e.name, frame: e.frame_id, seq: this.timeline.seq });
@@ -537,7 +574,9 @@ export class Session {
     const kind = req.isNavigationRequest() ? 'navigation' : 'subresource';
     let decision;
     try {
-      decision = await this.policy.origin.check(req.url(), kind);
+      // A public page must not reach services on this machine, even when local apps are allowed.
+      const from = kind === 'subresource' && this.policy.config.allow_loopback && isLoopbackUrl(req.url()) ? topUrl(req) : undefined;
+      decision = from && /^https?:/.test(from) && !isLoopbackUrl(from) ? { allowed: false, reason: 'a public page may not call an app on this machine' } : await this.policy.origin.check(req.url(), kind);
     } catch (e) {
       decision = { allowed: false, reason: `policy check failed: ${(e as Error).message}` };
     }
@@ -550,23 +589,41 @@ export class Session {
     await route.fallback().catch(() => undefined);
   }
 
-  private onWebSocket(ws: WebSocketRoute): void {
+  /** Returns when the decision is made: until then the page's socket is not open, so nothing it sends is lost. */
+  private onWebSocket(ws: WebSocketRoute): Promise<void> {
     const url = ws.url();
-    void this.policy.origin.check(url, 'subresource').then((d) => {
+    return this.policy.origin.check(url, 'subresource').then((d) => {
       if (!d.allowed) {
         this.timeline.append('policy_block', { url: this.redactor.url(url), kind: 'websocket', reason: d.reason });
         void ws.close({ code: 1008, reason: 'blocked by policy' }).catch(() => undefined);
       } else {
-        ws.connectToServer();
+        const server = ws.connectToServer();
+        // Forwarded by hand so that both directions can be recorded.
+        ws.onMessage((m) => {
+          this.pushMessage('websocket', 'sent', url, m);
+          server.send(m);
+        });
+        server.onMessage((m) => {
+          this.pushMessage('websocket', 'received', url, m);
+          ws.send(m);
+        });
       }
     });
   }
 
+  private pushMessage(channel: MessageRecord['channel'], direction: MessageRecord['direction'], url: string, data: string | Buffer): void {
+    const text = typeof data === 'string' ? this.redactor.body(truncate(data, 4000), 'application/json') : `(${data.length} bytes)`;
+    this.messages.push({ seq: this.timeline.seq, ts: nowIso(), channel, direction, url: this.redactor.url(url), data: text, action_id: this.currentActionId });
+    if (this.messages.length > MAX_RECORDS) this.messages.splice(0, 500);
+  }
+
   private onRequest(tab: TabState, req: Request): void {
-    this.inflight++;
+    // An event stream never finishes: it must not keep every later action waiting.
+    if (req.resourceType() !== 'eventsource') this.inflight++;
     const frame = req.frame?.();
     const rec: NetworkRecord = {
       request_id: shortId('req'),
+      n: ++this.requestCount,
       seq: this.timeline.seq,
       tab_id: tab.id,
       frame_url: frame && frame !== tab.page.mainFrame() ? this.redactor.url(frame.url()) : undefined,
@@ -583,13 +640,15 @@ export class Session {
     rec.request_headers = this.policy.config.allow_sensitive_data ? headers : this.redactor.headers(headers);
     const post = req.postData();
     if (post) rec.request_body = truncate(this.redactor.body(post, headers['content-type']), 8000);
+    const early = this.initiators.findIndex((i) => i.url === rec.url && i.method === rec.method);
+    if (early >= 0) rec.initiator = this.initiators.splice(early, 1)[0].stack;
     this.byRequest.set(req, rec);
     this.network.push(rec);
     if (this.network.length > MAX_RECORDS) this.network.splice(0, 500);
   }
 
   private async onRequestDone(req: Request, failure: string | undefined): Promise<void> {
-    this.inflight = Math.max(0, this.inflight - 1);
+    if (req.resourceType() !== 'eventsource') this.inflight = Math.max(0, this.inflight - 1);
     const rec = this.byRequest.get(req);
     if (!rec) return;
     rec.finished = true;
@@ -632,6 +691,7 @@ export class Session {
         rec.body_note = `body unavailable: ${(e as Error).message.split('\n')[0]}`;
       }
     }
+    rec.complete = true;
   }
 
   /** Wait until no requests have been in flight for `quietMs`, bounded by `maxMs`. */
@@ -646,6 +706,30 @@ export class Session {
       await sleep(40);
     }
     return this.inflight === 0;
+  }
+
+  /**
+   * Wait for what one action started: its own requests, bodies included, then a short quiet moment.
+   * Requests that were already running (polling, streams) are not waited for.
+   */
+  async settleAction(actionId: string, opts: { maxMs?: number; idleMs?: number; quietMs?: number } = {}): Promise<{ pending: NetworkRecord[] }> {
+    const start = Date.now();
+    let changed = start;
+    let last = '';
+    for (;;) {
+      const own = this.network.filter((r) => r.action_id === actionId && ['xhr', 'fetch', 'document'].includes(r.resource_type));
+      const pending = own.filter((r) => !r.complete);
+      const sig = `${own.length}/${pending.length}/${this.messages.length}`;
+      const now = Date.now();
+      if (sig !== last) {
+        last = sig;
+        changed = now;
+      }
+      // Nothing seen yet: allow for a debounce. Something finished: only the re-render is left.
+      const need = own.length ? (opts.quietMs ?? 160) : (opts.idleMs ?? 350);
+      if ((!pending.length && now - changed >= need) || now - start > (opts.maxMs ?? 10_000)) return { pending };
+      await sleep(25);
+    }
   }
 
   // ---------------------------------------------------------------- console / dialogs / downloads
@@ -815,5 +899,16 @@ export class Session {
       },
       pending_approvals: this.approvals.list({ session_id: this.id, status: 'pending' }).map((a) => ({ approval_id: a.approval_id, summary: a.summary })),
     };
+  }
+}
+
+/** URL of the page a request was made for. */
+function topUrl(req: Request): string | undefined {
+  try {
+    let f: Frame | null = req.frame();
+    while (f?.parentFrame()) f = f.parentFrame();
+    return f?.url();
+  } catch {
+    return undefined;
   }
 }

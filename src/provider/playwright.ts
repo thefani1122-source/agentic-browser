@@ -1,10 +1,11 @@
-import { chromium, firefox, webkit, type BrowserContextOptions, type BrowserType } from 'playwright';
+import type { BrowserContextOptions } from 'playwright';
 import type { BrowserCapabilities } from '../contracts/types.js';
 import { AbrError } from '../contracts/types.js';
 import { shortId } from '../util/ids.js';
+import { chromiumPath, playwright } from './load.js';
 import type { BrowserHandle, BrowserProvider, ConnectOptions, ContextHandle, EngineName, LaunchOptions } from './types.js';
 
-const ENGINES: Record<EngineName, BrowserType> = { chromium, firefox, webkit };
+const ENGINES: EngineName[] = ['chromium', 'firefox', 'webkit'];
 
 /** Capabilities that work through Playwright on every engine. */
 const BASE_CAPABILITIES = [
@@ -48,13 +49,15 @@ export class PlaywrightProvider implements BrowserProvider {
   readonly name = 'playwright';
 
   async launch(options: LaunchOptions): Promise<BrowserHandle> {
-    const type = ENGINES[options.engine];
-    if (!type) throw new AbrError('UNSUPPORTED_ENGINE', `Unknown engine ${options.engine}`);
+    if (!ENGINES.includes(options.engine)) throw new AbrError('UNSUPPORTED_ENGINE', `Unknown engine ${options.engine}`);
+    const pw = await playwright();
+    const executablePath = options.engine === 'chromium' ? await chromiumPath(pw) : undefined;
     try {
       // Playwright launches Chromium with --remote-debugging-pipe: no TCP debugging port is exposed.
-      const browser = await type.launch({
+      const browser = await pw[options.engine].launch({
         headless: options.headless,
         args: options.args,
+        executablePath,
         downloadsPath: options.downloadsPath,
         // Never inherit proxy credentials or env proxies from the host implicitly.
         proxy: undefined,
@@ -64,14 +67,14 @@ export class PlaywrightProvider implements BrowserProvider {
       const msg = (e as Error).message.split('\n')[0];
       throw new AbrError('BROWSER_LAUNCH_FAILED', `Could not launch ${options.engine}: ${msg}`, {
         recoverable: false,
-        hint: options.engine === 'chromium' ? 'Check the Playwright browser installation (PLAYWRIGHT_BROWSERS_PATH).' : `${options.engine} is not installed in this environment; use engine "chromium".`,
+        hint: options.engine === 'chromium' ? 'Run: npx playwright install chromium (or set ABR_BROWSER to an installed Chrome or Chromium).' : `${options.engine} is not installed in this environment; use engine "chromium".`,
       });
     }
   }
 
   async connect(options: ConnectOptions): Promise<BrowserHandle> {
     if (options.engine !== 'chromium') throw new AbrError('UNSUPPORTED', 'connect is only implemented for Chromium over CDP');
-    const browser = await chromium.connectOverCDP(options.endpoint);
+    const browser = await (await playwright()).chromium.connectOverCDP(options.endpoint);
     return { id: shortId('brw'), engine: 'chromium', browser, version: browser.version(), launched: false, headless: false };
   }
 
@@ -118,10 +121,11 @@ export class PlaywrightProvider implements BrowserProvider {
 
 /** Try launching each engine once to report what is really installed (spec §12.4: verify, don't assume). */
 export async function probeEngines(): Promise<Record<EngineName, { available: boolean; version?: string; error?: string }>> {
+  const pw = await playwright();
   const out = {} as Record<EngineName, { available: boolean; version?: string; error?: string }>;
-  for (const name of Object.keys(ENGINES) as EngineName[]) {
+  for (const name of ENGINES) {
     try {
-      const b = await ENGINES[name].launch({ headless: true, timeout: 15_000 });
+      const b = await pw[name].launch({ headless: true, timeout: 15_000, executablePath: name === 'chromium' ? await chromiumPath(pw) : undefined });
       out[name] = { available: true, version: b.version() };
       await b.close();
     } catch (e) {

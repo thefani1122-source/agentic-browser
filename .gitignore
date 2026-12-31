@@ -1,6 +1,8 @@
 # Dependencies and build output (reproducible with `npm ci` and `npm run build`)
 node_modules/
 dist/
+# The plugin is installed from git: its bundle is committed (npm run bundle)
+!plugin/dist/
 *.tsbuildinfo
 
 # Runtime data: sessions, artifacts, timelines, downloads and the generated

@@ -16,6 +16,8 @@ export interface OriginPolicyConfig {
   block_private_network: boolean;
   /** Subresources (images, scripts, XHR) to non-listed public origins: allowed or denied. Navigations are always checked. */
   subresources: 'allow_public' | 'same_as_navigation';
+  /** The user's own machine (localhost, 127.0.0.1, ::1; any port) counts as allowed. For testing apps under development. */
+  allow_loopback?: boolean;
 }
 
 export interface OriginDecision {
@@ -93,6 +95,16 @@ export function matchesOriginEntry(url: URL, entry: string): boolean {
   return host === phost;
 }
 
+/** localhost, *.localhost, 127.0.0.0/8 and ::1. Not the rest of the private network. */
+export function isLoopbackUrl(rawUrl: string): boolean {
+  try {
+    const host = stripBrackets(new URL(rawUrl).hostname.toLowerCase());
+    return host === 'localhost' || host.endsWith('.localhost') || host === '::1' || (isIP(host) === 4 && host.startsWith('127.'));
+  } catch {
+    return false;
+  }
+}
+
 export class OriginPolicy {
   private dnsCache = new Map<string, { privateAddr: boolean; at: number }>();
 
@@ -129,6 +141,8 @@ export class OriginPolicy {
     const host = stripBrackets(url.hostname.toLowerCase());
     if (ALWAYS_DENIED_HOSTS.has(host)) return { allowed: false, reason: 'cloud metadata endpoint is always denied' };
     if (this.isExplicitlyListed(url)) return { allowed: true, reason: 'origin is on the allow-list' };
+
+    if (this.config.allow_loopback && isLoopbackUrl(rawUrl)) return { allowed: true, reason: 'app on this machine' };
 
     const privateHost = (isIP(host) && isPrivateAddress(host)) || hostIsLocalName(host);
     if (privateHost && this.config.block_private_network) {

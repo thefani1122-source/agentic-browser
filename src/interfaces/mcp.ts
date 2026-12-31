@@ -1,7 +1,9 @@
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import type { ToolOutput } from '../contracts/types.js';
+import { AGENT_DESCRIPTIONS, AGENT_INSTRUCTIONS, AGENT_SCHEMAS, type AgentBrowser, type AgentToolName } from '../agent/tools.js';
 import type { BrowserService } from '../service/service.js';
+import { VERSION } from '../version.js';
 
 /**
  * MCP server (stdio). Every tool is a thin wrapper over BrowserService.call — identical behaviour to
@@ -27,7 +29,7 @@ export function toMcpContent(out: ToolOutput): { content: Array<{ type: 'text'; 
 }
 
 export function createMcpServer(service: BrowserService): McpServer {
-  const server = new McpServer({ name: 'agentic-browser-runtime', version: '0.1.0' }, { instructions: MCP_INSTRUCTIONS });
+  const server = new McpServer({ name: 'agentic-browser-runtime', version: VERSION }, { instructions: MCP_INSTRUCTIONS });
   for (const tool of service.list()) {
     server.registerTool(
       tool.name,
@@ -41,5 +43,25 @@ export function createMcpServer(service: BrowserService): McpServer {
 export async function runMcpStdio(service: BrowserService): Promise<McpServer> {
   const server = createMcpServer(service);
   await server.connect(new StdioServerTransport());
+  return server;
+}
+
+const READ_ONLY = new Set<AgentToolName>(['look', 'inspect', 'check']);
+
+/** The default surface: six tools with plain-text replies (src/agent). */
+export function createAgentMcpServer(agent: AgentBrowser): McpServer {
+  const server = new McpServer({ name: 'abr', version: VERSION }, { instructions: AGENT_INSTRUCTIONS });
+  agent.ask = async (question) => {
+    if (!server.server.getClientCapabilities()?.elicitation) return undefined;
+    const r = await server.server.elicitInput({ message: question, requestedSchema: { type: 'object', properties: {} } }).catch(() => undefined);
+    return r ? r.action === 'accept' : undefined;
+  };
+  for (const name of Object.keys(AGENT_SCHEMAS) as AgentToolName[]) {
+    const readOnly = READ_ONLY.has(name);
+    server.registerTool(name, { description: AGENT_DESCRIPTIONS[name], inputSchema: AGENT_SCHEMAS[name].shape, annotations: { readOnlyHint: readOnly, ...(readOnly ? {} : { destructiveHint: name === 'act' }) } }, async (args: unknown) => {
+      const r = await agent.call(name, args);
+      return { content: [{ type: 'text' as const, text: r.text }, ...(r.images ?? []).map((i) => ({ type: 'image' as const, data: i.base64, mimeType: i.mime }))], isError: !!r.isError };
+    });
+  }
   return server;
 }

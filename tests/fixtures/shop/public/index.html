@@ -1,0 +1,27 @@
+<!doctype html>
+<html lang="en">
+  <head><title>Shop</title><meta name="viewport" content="width=device-width"></head>
+  <body>
+    <h1>Shop admin</h1>
+    <label>Product <input id="product"></label>
+    <label>Quantity <input id="quantity" type="number" value="2"></label>
+    <button id="add">Add order</button>
+    <button id="load">Load products</button>
+    <button id="save">Save settings</button>
+    <button id="export">Export</button>
+    <button id="copy">Copy link</button>
+    <button id="report">Run report</button>
+    <button id="refund">Refund</button>
+    <button id="show">Show details</button>
+    <button id="invoice">Create invoice</button>
+    <button id="chat">Send message</button>
+    <button id="remove">Delete order</button>
+    <div role="combobox" tabindex="0" id="country" aria-expanded="false" aria-label="Country">Choose</div>
+    <ul role="listbox" id="countries" hidden><li role="option">India</li><li role="option">Pakistan</li></ul>
+    <ul><li>Pen <button>Edit</button></li><li>Book <button>Edit</button></li></ul>
+    <ul id="list"></ul>
+    <p id="status" role="status"></p>
+    <a href="/second">Second page</a>
+    <script src="/shop.js"></script>
+  </body>
+</html>

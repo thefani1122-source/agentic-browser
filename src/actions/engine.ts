@@ -4,10 +4,11 @@ import type { ElementHandle, Page } from 'playwright';
 import { AbrError, SCHEMA_VERSION, type ActionResult, type ActionStatus, type CorrelatedEvents, type TargetSpec } from '../contracts/types.js';
 import { runChecks, overallVerdict, type Check } from '../evidence/assert.js';
 import { elementFn } from '../observation/inpage.js';
+import { isLoopbackUrl } from '../policy/origin.js';
 import { classifyRisk, isRetrySafe } from '../policy/risk.js';
 import type { RiskClass } from '../policy/policy.js';
 import type { Session, TabState } from '../session/session.js';
-import { nowIso, shortId, truncate } from '../util/ids.js';
+import { nowIso, shortId, sleep, truncate } from '../util/ids.js';
 import { describeTarget, resolveTarget, ResolveError, type Resolved } from './target.js';
 
 /**
@@ -62,6 +63,8 @@ export interface ActInput {
   timeout_ms?: number;
   type_delay_ms?: number;
   sensitive?: boolean;
+  /** Replaces the default wait after the action (used by the agent tools). */
+  settle?: (action_id: string) => Promise<void>;
 }
 
 const EMPTY_EVENTS = (): CorrelatedEvents => ({ navigations: [], requests: [], console_errors: [], page_errors: [], dialogs: [], popups: [], downloads: [], policy_blocks: [] });
@@ -153,6 +156,30 @@ async function waitState(h: ElementHandle, state: 'visible' | 'enabled' | 'edita
   } catch {
     return false;
   }
+}
+
+/** A select built from divs: open it, then click the option with this text. */
+async function pickFromList(page: Page, h: ElementHandle, value: string, timeout: number): Promise<string> {
+  await h.click({ timeout });
+  const frame = (await h.ownerFrame()) ?? page.mainFrame();
+  const exact = new RegExp(`^\\s*${value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\s*$`, 'i');
+  const lists = ['option', 'menuitemradio', 'menuitem', 'treeitem'] as const;
+  const end = Date.now() + Math.min(timeout, 3000);
+  for (;;) {
+    for (const role of lists) {
+      for (const name of [exact, value]) {
+        const found = frame.getByRole(role, { name }).filter({ visible: true });
+        if ((await found.count()) > 0) {
+          await found.first().click({ timeout: 2000 });
+          return value;
+        }
+      }
+    }
+    if (Date.now() > end) break;
+    await sleep(100);
+  }
+  const offered = await frame.getByRole('option').filter({ visible: true }).allInnerTexts().catch(() => []);
+  throw new AbrError('OPTION_NOT_FOUND', `Opened the control, but no option "${value}" appeared`, { hint: offered.length ? `Offered: ${offered.slice(0, 15).map((o) => o.trim()).join(', ')}` : 'It shows no elements with the role option; click it, look, and click the entry.' });
 }
 
 export async function act(session: Session, input: ActInput): Promise<ActionResult> {
@@ -258,6 +285,8 @@ async function actInner(session: Session, input: ActInput): Promise<ActionResult
     declared: input.declared_risk,
   };
   const risk = classifyRisk(riskInput);
+  // An app under development on this machine: "Send" and "Pay" are what is being tested.
+  if (risk.risk === 'external' && session.policy.config.allow_loopback && isLoopbackUrl(page.url())) risk.risk = 'mutation';
   result.risk = risk.risk;
   result.retry_safe = isRetrySafe(input.action, risk.risk);
   if (!session.policy.allows(risk.risk)) {
@@ -384,6 +413,10 @@ async function actInner(session: Session, input: ActInput): Promise<ActionResult
       case 'select': {
         const vals = input.values ?? (input.value !== undefined ? [input.value] : []);
         if (!vals.length) throw new AbrError('INVALID_INPUT', 'select needs value or values (option value or label)');
+        if (facts.tag !== 'select') {
+          warnings.push(`Selected: ${await pickFromList(page, h!, vals[0], timeout)}`);
+          break;
+        }
         let selected = await h!.selectOption(vals, { force: forced, timeout }).catch(async () => h!.selectOption(vals.map((label) => ({ label })), { force: forced, timeout }));
         if (!selected.length) selected = await h!.selectOption(vals.map((label) => ({ label })), { force: forced, timeout });
         warnings.push(`Selected: ${selected.join(', ')}`);
@@ -451,7 +484,8 @@ async function actInner(session: Session, input: ActInput): Promise<ActionResult
   }
 
   // ---- settle, postcondition, evidence
-  await session.settle(Math.min(input.settle_ms ?? 1200, 10_000));
+  if (input.settle) await input.settle(action_id);
+  else await session.settle(Math.min(input.settle_ms ?? 1200, 10_000));
   let status: ActionStatus = 'success';
   let err: { code: string; message: string; hint?: string } | undefined;
   if (input.expect?.length) {
@@ -489,7 +523,7 @@ async function actInner(session: Session, input: ActInput): Promise<ActionResult
 }
 
 /** Navigation through the same policy/evidence pipeline. */
-export async function navigate(session: Session, input: { url?: string; op?: 'goto' | 'back' | 'forward' | 'reload'; tab_id?: string; wait_until?: 'load' | 'domcontentloaded' | 'networkidle' | 'commit'; timeout_ms?: number }): Promise<ActionResult & { http_status?: number; redirect_chain?: string[] }> {
+export async function navigate(session: Session, input: { url?: string; op?: 'goto' | 'back' | 'forward' | 'reload'; tab_id?: string; wait_until?: 'load' | 'domcontentloaded' | 'networkidle' | 'commit'; settle?: (action_id: string) => Promise<void>; timeout_ms?: number }): Promise<ActionResult & { http_status?: number; redirect_chain?: string[] }> {
   return session.exclusive(async () => {
     const started = Date.now();
     const action_id = shortId('act');
@@ -559,7 +593,8 @@ export async function navigate(session: Session, input: { url?: string; op?: 'go
       } else if (op !== 'goto') {
         res.warnings.push(op === 'reload' ? 'No response (same-document reload?)' : 'No history entry to go to, or a same-document navigation.');
       }
-      await session.settle(800);
+      if (input.settle) await input.settle(action_id);
+      else await session.settle(800);
     } catch (e) {
       const msg = (e as Error).message;
       if (/net::ERR_/.test(msg)) {

@@ -1,0 +1,15 @@
+{
+  "name": "abr",
+  "description": "ABR: a browser that coding agents use to run and test the app they build.",
+  "owner": {
+    "name": "ABR"
+  },
+  "plugins": [
+    {
+      "name": "abr",
+      "source": "./plugin",
+      "description": "Runs your app in a real browser. Each click reports what changed, what the backend answered, what went wrong, and the source line.",
+      "category": "development"
+    }
+  ]
+}

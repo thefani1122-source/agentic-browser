@@ -1,12 +1,15 @@
 #!/usr/bin/env node
 import { parseArgs } from 'node:util';
-import { resolve } from 'node:path';
+import { tmpdir, userInfo } from 'node:os';
+import { join, resolve } from 'node:path';
 import { readFileSync } from 'node:fs';
 import { BrowserService } from '../service/service.js';
 import { DEFAULT_SERVER_CONFIG, type ServerConfig } from '../session/manager.js';
 import { PERMISSION_LEVELS, type PermissionLevel } from '../contracts/types.js';
 import { createHttpServer, listen, loadOrCreateTokens } from './http.js';
-import { runMcpStdio } from './mcp.js';
+import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
+import { AgentBrowser } from '../agent/tools.js';
+import { createAgentMcpServer, runMcpStdio } from './mcp.js';
 import { AbrClient } from '../sdk/client.js';
 import { probeEngines } from '../provider/playwright.js';
 
@@ -14,7 +17,9 @@ const HELP = `abr — Agentic Browser Runtime
 
 Server commands
   abr serve   [--port 8787] [--host 127.0.0.1] [server options]   REST + SSE API and operator console
-  abr mcp     [--console-port N] [server options]                  MCP over stdio (optionally + operator console)
+  abr mcp     [--app DIR] [--start CMD] [--log FILE] [server options]
+                                                                   MCP over stdio for coding agents: 6 tools, plain text
+  abr mcp --tools=all [--console-port N] [server options]          the 26 detailed tools (JSON), for regulated use
   abr testapp [--port 4300] [--other-port 4301]                    controlled test application
   abr doctor                                                       check which browser engines can launch
 
@@ -26,6 +31,11 @@ Client commands (talk to a running 'abr serve'; --url/ABR_URL, --token/ABR_TOKEN
   abr approve <approval_id> [--note text]                           (operator token)
   abr reject  <approval_id> [--note text]                           (operator token)
   abr control <session_id> pause|resume|cancel                      (operator token)
+
+Options of 'abr mcp'
+  --app DIR                 the project: its app is started from here, its source lines are shown (default: current directory)
+  --start CMD               command that starts the app (repeatable: backend and frontend). Default: package.json dev, start or serve
+  --log FILE                log file of a server you run yourself (repeatable)
 
 Server options
   --data-dir DIR            where sessions, artifacts and tokens live (default .abr-data)
@@ -47,6 +57,10 @@ const { values: opt, positionals } = parseArgs({
     'other-port': { type: 'string' },
     host: { type: 'string' },
     'console-port': { type: 'string' },
+    tools: { type: 'string' },
+    app: { type: 'string' },
+    start: { type: 'string', multiple: true },
+    log: { type: 'string', multiple: true },
     'data-dir': { type: 'string' },
     headed: { type: 'boolean' },
     'max-level': { type: 'string' },
@@ -141,6 +155,14 @@ async function main(): Promise<void> {
     }
     case 'mcp': {
       const cfg = serverConfig();
+      const all = opt.tools === 'all';
+      if (!all) {
+        // The agent tools: free on this machine, a person's yes on real websites. An explicit --max-level still rules.
+        process.env.ABR_LOG_LEVEL ??= 'warn';
+        cfg.allow_loopback = true;
+        cfg.max_level = (opt['max-level'] as PermissionLevel | undefined) ?? 'external_side_effects';
+        cfg.data_dir = resolve(opt['data-dir'] ?? process.env.ABR_DATA_DIR ?? join(tmpdir(), `abr-${userInfo().username}`));
+      }
       const service = new BrowserService(cfg);
       // stdout carries the MCP protocol: everything human-readable goes to stderr.
       let close: (() => void) | undefined;
@@ -150,6 +172,21 @@ async function main(): Promise<void> {
         const port = await listen(server, Number(opt['console-port']), '127.0.0.1');
         close = () => server.close();
         process.stderr.write(`ABR operator console: http://127.0.0.1:${port}/console (operator token in ${cfg.data_dir}/tokens.json)\n`);
+      }
+      if (!all) {
+        const agent = new AgentBrowser(service.manager, { dir: resolve(opt.app ?? process.env.ABR_APP ?? '.'), start: opt.start, logs: opt.log?.map((f) => resolve(f)) });
+        await createAgentMcpServer(agent).connect(new StdioServerTransport());
+        const stop = async () => {
+          await agent.close().catch(() => undefined);
+          close?.();
+          await service.shutdown().catch(() => undefined);
+          process.exit(0);
+        };
+        for (const e of ['SIGINT', 'SIGTERM', 'SIGHUP'] as const) process.on(e, () => void stop());
+        process.stdin.on('end', () => void stop());
+        // The client is gone without a goodbye.
+        process.stdout.on('error', () => void stop());
+        return;
       }
       await runMcpStdio(service);
       onShutdown(service, close);

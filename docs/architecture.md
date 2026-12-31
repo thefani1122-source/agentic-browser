@@ -45,6 +45,17 @@ or the CLI. Everything runs in one Node process (see ADR 0001 for why).
    `browser_assert`. Not met → `failed` / `POSTCONDITION_NOT_MET`, never a generic success.
 7. **Result**: status, resolved target, correlated events, `retry_safe`, warnings, evidence refs.
 
+## The six agent tools (`src/agent`, `src/app`)
+
+They sit on the same session and action engine, and replace its JSON with one story per action:
+
+1. `outline.ts` takes the visible page as lines before and after, and compares them by ref, then by text.
+2. The engine acts. `Session.settleAction` waits for the requests *this action* started, not for polling or streams.
+3. `findings.ts` (pure functions) judges the evidence: refused, error inside a 200, sent twice, nothing happened, data not shown.
+4. `source.ts` follows the request's call stack through source maps to the project; `routes.ts` finds the handler;
+   `runner.ts` supplies what the server printed during the action.
+5. `story.ts` writes it down, problems first.
+
 ## Observation modes
 
 `summary` (page state, top elements, short text), `interactive` (paged inventory with refs, geometry,

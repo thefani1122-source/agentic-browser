@@ -1,21 +1,75 @@
 # Agentic Browser Runtime (ABR)
 
-A real Chromium that AI agents can see, operate and diagnose through a typed, policy-governed interface —
-over **MCP**, **REST + SSE**, a **TypeScript SDK** or a **CLI**. ABR contains no model logic; any LLM or
-agent framework can drive it.
+A real Chromium for coding agents: it starts the app you are building, uses it, and says **what each click
+caused**. Not only "clicked", but what changed on the page, which request was sent, what the backend answered,
+what is wrong with it, and the source line on both sides.
 
-- **Eyes**: compact page summaries, interactive-element inventories with stable refs, accessibility and
-  DOM views, screenshots, frames and open shadow DOM, network, console/page errors, storage, performance.
-- **Hands**: click/dblclick/hover/fill/type/press/select/check/upload/scroll/drag/dialogs/tabs/popups,
-  semantic targets first, coordinate actions bound to a fresh screenshot, refusal to guess on ambiguity,
-  stale-reference detection, postconditions (`expect`) so success means the outcome was observed.
+```
+> act: click "Create order"
+click Create order: 3 problems
+PROBLEM POST /api/orders → 500. Backend says: Error TypeError: Cannot read properties of undefined (reading 'name')
+  sent {"customerName":"Sana"}
+  from src/api.ts:4  const res = await fetch(BASE + path, {
+     src/App.tsx:19  await request('POST', '/orders', { customerName: name });
+  handled at server/index.js:6  app.use('/api/orders', orders);
+  backend failed at server/orders.js:7  const label = customer.name.trim();
+PROBLEM The page's script crashed: SyntaxError: Unexpected token '<', "<!DOCTYPE "... is not valid JSON
+PROBLEM The page shows the user nothing about that failure
+```
+
+It also reports the failures that look like success: an error inside a `200`, a list the backend returned under
+another name than the page reads, a button without a handler, one click that sends the same request twice.
+
+## Install in Claude Code
+
+```bash
+claude plugin marketplace add thefani1122-source/agentic-browser
+```
+
+```bash
+claude plugin install abr@abr
+```
+
+Needs Node 22. On first use it puts Playwright in `~/.abr`, and downloads Chromium unless Chrome is installed.
+Then ask: "open the app and try the checkout".
+
+Any other MCP client (Codex, Cursor, …), from a clone:
+
+```json
+{ "mcpServers": { "abr": { "command": "node", "args": ["/ABSOLUTE/PATH/agentic-browser/plugin/dist/abr.mjs", "mcp", "--app", "/PATH/TO/YOUR/APP"] } } }
+```
+
+## The six tools
+
+| Tool | What it does |
+|---|---|
+| `open` | Opens a url; without one, starts the project's `dev`, `start` or `serve` script and opens that. `device: "iPhone 13"` for a phone |
+| `act` | One or more steps: click, fill, select, press, upload, drag, back… Controls are named as you see them: `"Add order"`. Stops at the first problem |
+| `look` | The page as text with refs, or a screenshot |
+| `inspect` | One request in full, network, console, server log, WebSocket messages, storage, performance, one control, or a JavaScript expression |
+| `check` | Waits until a text, address or request is there, or nothing has failed |
+| `close` | Closes the browser and stops the app |
+
+`PROBLEM` is a fact. `CHECK` is worth a look and may be fine. Details: [agent tools](docs/agent-tools.md).
+
+On your own machine nothing is blocked or needs approval. On a real website, a control that looks like paying,
+sending or deleting asks you first.
+
+Options of `abr mcp`: `--app DIR`, `--start "CMD"` (repeat it for a separate backend), `--log FILE` for a server you
+run yourself, `--headed` to watch.
+
+## The detailed runtime
+
+Under the six tools is a runtime with 26 typed tools (JSON), for products that need an audit trail:
+`abr mcp --tools=all`, **REST + SSE**, a **TypeScript SDK** or a **CLI**. It contains no model logic.
+
 - **Safety**: ephemeral isolated sessions, origin allow-list (incl. redirect hops and private networks),
   permission levels, human approval for external side effects, secret redaction, task-scoped files,
   budgets, pause/cancel, crash recovery.
 - **Evidence**: immutable hashed artifacts, append-only timeline, assertions, acceptance criteria with
   PASS / FAIL / BLOCKED / NOT TESTED / INCONCLUSIVE, reports that say what was *not* verified.
 
-Docs: [architecture](docs/architecture.md) · [tool reference](docs/tool-reference.md) ·
+Docs: [agent tools](docs/agent-tools.md) · [architecture](docs/architecture.md) · [tool reference](docs/tool-reference.md) ·
 [security model](docs/security-model.md) · [test results & limitations](docs/test-results.md) ·
 [ADR 0001](docs/adr/0001-implementation-plan.md)
 
@@ -47,14 +101,14 @@ Start the controlled test application (login, forms, SPA, failing API, popups, f
 npm run testapp
 ```
 
-### MCP (Claude Desktop, Claude Code, or any MCP client)
+### MCP with all 26 tools
 
 ```json
 {
   "mcpServers": {
     "abr": {
       "command": "npx",
-      "args": ["tsx", "/ABSOLUTE/PATH/agentic-browser/src/interfaces/cli.ts", "mcp",
+      "args": ["tsx", "/ABSOLUTE/PATH/agentic-browser/src/interfaces/cli.ts", "mcp", "--tools=all",
                "--allowed-origin", "http://127.0.0.1:4300", "--console-port", "8788"]
     }
   }
@@ -125,17 +179,20 @@ npm run test:unit
 npm run test:integration
 ```
 
-Unit tests cover pure logic; integration tests run 28 scenarios against real Chromium and the test app —
+Unit tests cover pure logic; integration tests run 41 scenarios against real Chromium and two test apps —
 no browser mocks. See [docs/test-results.md](docs/test-results.md) for the latest results.
 
 ## Layout
 
 ```
+src/agent       the six tools: page text and diff, findings, replies
+src/app         runs the app, server log, source lines, route lookup
 src/contracts   shared types and statuses        src/policy     origin, risk, levels, approvals, redaction
 src/provider    Playwright provider              src/cdp        allow-listed CDP adapter
 src/session     session lifecycle and manager    src/observation in-page library + observe modes
 src/actions     target resolution + action engine src/evidence  artifacts, timeline, assertions, reports
 src/integrations diagnostic connectors           src/service    tool registry (26 tools)
 src/interfaces  MCP, REST/SSE, operator console, CLI          src/sdk  TypeScript client
+plugin/         Claude Code plugin (bundled: npm run bundle)
 testapp/        controlled test application      tests/         unit + real-browser integration
 ```

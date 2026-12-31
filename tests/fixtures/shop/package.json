@@ -1,0 +1,1 @@
+{ "name": "shop-fixture", "private": true, "scripts": { "dev": "node server.mjs" } }

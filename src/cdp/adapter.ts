@@ -59,6 +59,9 @@ export class CdpPageAdapter {
       /** Decide whether a redirect hop may be followed. Without it, redirects are not intercepted. */
       redirectGuard?: (url: string, resourceType: string) => Promise<{ allowed: boolean; reason: string }>;
       onRedirectBlocked?: (url: string, reason: string) => void;
+      /** The code that sent a request: call frames with 0-based positions made 1-based. */
+      onInitiator?: (url: string, method: string, stack: Array<{ url: string; line: number; column: number; fn: string }>) => void;
+      onServerEvent?: (url: string, data: string) => void;
     },
   ): Promise<CdpPageAdapter> {
     const session = await context.newCDPSession(page);
@@ -73,6 +76,18 @@ export class CdpPageAdapter {
     await a.send('Page.enable');
     await a.send('Page.setLifecycleEventsEnabled', { enabled: true });
     await a.send('Performance.enable');
+    if (handlers.onInitiator || handlers.onServerEvent) {
+      type Stack = { callFrames: Array<{ url: string; lineNumber: number; columnNumber: number; functionName: string }>; parent?: Stack };
+      const streams = new Map<string, string>();
+      session.on('Network.requestWillBeSent', (ev: { requestId: string; request: { url: string; method: string }; type?: string; initiator: { stack?: Stack } }) => {
+        if (ev.type === 'EventSource') streams.set(ev.requestId, ev.request.url);
+        const frames: Array<{ url: string; line: number; column: number; fn: string }> = [];
+        for (let s = ev.initiator.stack; s && frames.length < 30; s = s.parent) for (const f of s.callFrames) if (f.url) frames.push({ url: f.url, line: f.lineNumber + 1, column: f.columnNumber + 1, fn: f.functionName });
+        if (frames.length && (ev.type === 'Fetch' || ev.type === 'XHR')) handlers.onInitiator?.(ev.request.url, ev.request.method, frames);
+      });
+      session.on('Network.eventSourceMessageReceived', (ev: { requestId: string; data: string }) => handlers.onServerEvent?.(streams.get(ev.requestId) ?? '', ev.data));
+      await a.send('Network.enable');
+    }
     if (handlers.redirectGuard) {
       const guard = handlers.redirectGuard;
       session.on('Fetch.requestPaused', (ev: { requestId: string; request: { url: string }; resourceType: string; redirectedRequestId?: string }) => {

@@ -30,7 +30,7 @@ test('MCP: a separate process speaks the protocol over stdio and drives a real b
   const dataDir = mkdtempSync(join(tmpdir(), 'abr-mcp-'));
   const transport = new StdioClientTransport({
     command: process.execPath,
-    args: ['--import', 'tsx', join(ROOT, 'src/interfaces/cli.ts'), 'mcp', '--data-dir', dataDir, '--allowed-origin', app.url],
+    args: ['--import', 'tsx', join(ROOT, 'src/interfaces/cli.ts'), 'mcp', '--tools=all', '--data-dir', dataDir, '--allowed-origin', app.url],
     cwd: ROOT,
     env: { ...process.env, ABR_LOG_LEVEL: 'error' } as Record<string, string>,
     stderr: 'pipe',
