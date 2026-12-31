@@ -243,6 +243,101 @@ var api = {
     recs.sort(function (a, b) { return (b.in_viewport ? 1 : 0) - (a.in_viewport ? 1 : 0); });
     return { elements: recs, nextBase: next, scanned: state.scanned, truncatedScan: state.truncatedScan };
   },
+  /**
+   * The visible page as short lines in reading order: headings, text, and controls with a ref.
+   * Read-only, except for a mutation counter that tells "something changed" from "nothing did".
+   */
+  outline: function (_el, arg) {
+    var r = reg();
+    r.refs.forEach(function (node, key) { if (!node.isConnected) r.refs.delete(key); });
+    if (!r.observer) {
+      r.mutations = 0;
+      r.observer = new MutationObserver(function (l) { r.mutations += l.length; });
+      r.observer.observe(document, { subtree: true, childList: true, attributes: true, characterData: true });
+    }
+    var next = arg.base, lines = [], buf = '', truncated = false, seen = 0, labelOnly = false;
+    var SKIP = { script:1, style:1, noscript:1, template:1, head:1, link:1, meta:1, iframe:1 };
+    var CONTAINERS = { dialog:1, alertdialog:1, listbox:1, menu:1, tablist:1, navigation:0, toolbar:0 };
+    function push(l) { if (labelOnly && !l.ref) return; if (lines.length >= (arg.max || 1500)) { truncated = true; return; } lines.push(l); }
+    function flush(prefix) { var t = norm(buf).replace(/^(\| )+|( \|)+$/g, ''); buf = ''; if (t && !/^[|·•\-–—\/]$/.test(t)) push({ t: (prefix || '') + clip(t, 240) }); }
+    function shown(el) {
+      if (el.checkVisibility && !el.checkVisibility({ checkOpacity: false, checkVisibilityCSS: true })) return false;
+      var b = el.getBoundingClientRect();
+      // Text for screen readers only: 1px boxes. Not a zero-height parent of positioned children.
+      return !(b.width <= 1 && b.height <= 1 && b.width > 0 && getComputedStyle(el).overflow === 'hidden');
+    }
+    function refOf(el) {
+      var id = r.ids.get(el);
+      if (!id) { id = arg.prefix + 'e' + (next++); r.ids.set(el, id); }
+      r.refs.set(id, el);
+      return id;
+    }
+    function control(el) {
+      var tag = el.tagName.toLowerCase(), role = roleOf(el), name = nameOf(el);
+      var type = tag === 'input' ? (el.getAttribute('type') || 'text').toLowerCase() : '';
+      var st = [];
+      if (type === 'checkbox' || type === 'radio') { if (el.checked) st.push('checked'); }
+      else if (el.getAttribute('aria-checked') === 'true') st.push('checked');
+      if (el.getAttribute('aria-selected') === 'true') st.push('selected');
+      if (el.getAttribute('aria-pressed') === 'true') st.push('pressed');
+      if (el.getAttribute('aria-current') && el.getAttribute('aria-current') !== 'false') st.push('current');
+      var ex = el.getAttribute('aria-expanded'); if (ex === 'true') st.push('open');
+      if (el.getAttribute('aria-invalid') === 'true' || (el.willValidate && el.validity && !el.validity.valid && el.matches(':user-invalid'))) st.push('invalid' + (el.validationMessage ? ': ' + clip(el.validationMessage, 80) : ''));
+      if (!isEnabled(el)) st.push('disabled');
+      if (el.readOnly) st.push('read-only');
+      var s = (role === 'generic' || role === 'none' ? 'clickable' : type === 'file' ? 'file-input' : role) + (name ? ' "' + clip(name, 90) + '"' : '');
+      if (tag === 'select') {
+        var o = el.selectedOptions ? Array.prototype.map.call(el.selectedOptions, function (x) { return norm(x.textContent); }).join(', ') : '';
+        var all = Array.prototype.map.call(el.options, function (x) { return norm(x.textContent); });
+        s += ' = "' + clip(o, 60) + '" (options: ' + clip(all.slice(0, 12).join(' / '), 200) + (all.length > 12 ? ' … ' + all.length + ' in all' : '') + ')';
+      } else if ((tag === 'input' && !/^(checkbox|radio|submit|button|reset|image)$/.test(type)) || tag === 'textarea') {
+        var v = type === 'password' ? (el.value ? '•••' : '') : type === 'file' ? Array.prototype.map.call(el.files || [], function (f) { return f.name; }).join(', ') : el.value;
+        s += ' = "' + clip(v, 80) + '"';
+      } else if ((role === 'textbox' || role === 'combobox') && textOf(el) && textOf(el) !== name) s += ' = "' + clip(textOf(el), 80) + '"';
+      if (st.length) s += ' (' + st.join(', ') + ')';
+      push({ t: s, ref: refOf(el), role: role, name: name, tag: tag });
+    }
+    function kids(node) {
+      if (node.shadowRoot) return node.shadowRoot.childNodes;
+      if (node.tagName === 'SLOT' && node.assignedNodes) { var a = node.assignedNodes(); if (a.length) return a; }
+      return node.childNodes;
+    }
+    function each(node) { var k = kids(node); for (var i = 0; i < k.length; i++) visit(k[i]); }
+    function visit(node) {
+      if (truncated || ++seen > 40000) { truncated = true; return; }
+      if (node.nodeType === 3) { buf += node.nodeValue; return; }
+      if (node.nodeType !== 1) return;
+      var tag = node.tagName.toLowerCase();
+      if (SKIP[tag] || !shown(node)) return;
+      if (tag === 'br') { flush(); return; }
+      if (tag === 'svg') { var tt = node.getAttribute('aria-label'); if (tt) buf += ' ' + tt + ' '; return; }
+      var role = (node.getAttribute('role') || '').split(/\s+/)[0];
+      if (isInteractive(node)) {
+        // A clickable card with its own buttons, or a focusable region: its parts say more than it does.
+        var inner = tag !== 'select' && node.querySelector && node.querySelector('a[href],button,input,select,textarea,[role=button],[role=option],[role=menuitem],[role=tab]');
+        if (!inner || /^(button|a|summary)$/.test(tag)) { flush(); if (tag === 'canvas') push({ t: 'canvas ' + node.width + 'x' + node.height, ref: refOf(node), role: 'canvas', name: '', tag: tag }); else control(node); return; }
+      }
+      if (/^h[1-6]$/.test(tag) || role === 'heading') { flush(); each(node); flush('#'.repeat(+tag[1] || 2) + ' '); return; }
+      if (tag === 'img') { var alt = norm(node.getAttribute('alt')); if (node.complete && !node.naturalWidth && node.getAttribute('src')) { flush(); push({ t: 'image did not load' + (alt ? ' "' + clip(alt, 60) + '"' : '') + ': ' + clip(node.getAttribute('src'), 100) }); } else if (alt) { flush(); push({ t: 'image "' + clip(alt, 60) + '"' }); } return; }
+      if (tag === 'label' && node.control) {
+        // The control's own line carries this text.
+        flush(); if (node.contains(node.control)) { var was = labelOnly; labelOnly = true; each(node); flush(); labelOnly = was; } return;
+      }
+      if (tag === 'td' || tag === 'th') { each(node); buf += ' | '; return; }
+      if (CONTAINERS[role] || tag === 'dialog') { flush(); var lb = nameOf2(node); push({ t: (role || tag) + (lb ? ' "' + clip(lb, 80) + '"' : '') + ':' }); each(node); flush(); return; }
+      if (role === 'alert' || role === 'status') { flush(); each(node); flush(role + ': '); return; }
+      var d = getComputedStyle(node).display;
+      if (/^inline/.test(d) || d === 'contents') { each(node); if (d !== 'inline' && d !== 'contents') buf += ' '; return; }
+      flush();
+      each(node);
+      flush(tag === 'li' ? '- ' : '');
+    }
+    function nameOf2(el) { var l = el.getAttribute('aria-labelledby'); return l ? byIdText(el.getRootNode(), l) : norm(el.getAttribute('aria-label')); }
+    if (document.body) visit(document.body);
+    flush();
+    return { lines: lines, nextBase: next, truncated: truncated, mutations: r.mutations, canvas: !!document.querySelector('canvas') };
+  },
+  mutations: function () { var r = reg(); return r.observer ? r.mutations : -1; },
   lookup: function (_el, arg) {
     var r = reg();
     var el = r.refs.get(arg.id);

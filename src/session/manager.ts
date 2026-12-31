@@ -23,6 +23,8 @@ export interface ServerConfig {
   /** Origins that are always considered "test environment" (enables test-data-only side-effect policy). */
   test_origins: string[];
   commands: Record<string, { cmd: string; args: string[]; cwd?: string; timeout_ms?: number }>;
+  /** Apps on this machine need no allow-list entry and no approval (the agent tools' default). */
+  allow_loopback?: boolean;
 }
 
 export const DEFAULT_SERVER_CONFIG: ServerConfig = {
@@ -104,6 +106,7 @@ export class SessionManager {
       level,
       allowed_origins: origins,
       block_private_network: req.block_private_network ?? true,
+      allow_loopback: !!this.config.allow_loopback,
       side_effect_policy: sideEffect,
       allow_sensitive_data: sensitive,
       max_actions: Math.min(lim.max_actions ?? DEFAULT_POLICY.max_actions, 5000),

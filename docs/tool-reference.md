@@ -1,7 +1,7 @@
 # Tool reference
 
 Generated from the live tool registry by `npx tsx scripts/gen-tool-reference.ts` — do not edit by hand.
-The same 26 tools are exposed identically over MCP (`abr mcp`), REST (`POST /v1/tools/<name>`), the TypeScript SDK (`AbrClient.call`) and the CLI (`abr call <name> '<json>'`).
+The same 26 tools are exposed identically over MCP (`abr mcp --tools=all`), REST (`POST /v1/tools/<name>`), the TypeScript SDK (`AbrClient.call`) and the CLI (`abr call <name> '<json>'`).
 
 Every result has a `status`: `success`, `failed`, `blocked_by_policy`, `needs_approval`, `unsupported`, `timed_out`, `ambiguous_target`, `stale_element_reference` or `partially_completed`, and on anything but success an `error` with `code`, `message` and usually a `hint`. Text that came from a web page is labelled `trust.page_content: "untrusted"`.
 

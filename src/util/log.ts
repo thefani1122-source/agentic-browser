@@ -3,10 +3,10 @@
  */
 type Level = 'debug' | 'info' | 'warn' | 'error';
 const order: Record<Level, number> = { debug: 10, info: 20, warn: 30, error: 40 };
-const threshold = order[(process.env.ABR_LOG_LEVEL as Level) || 'info'] ?? 20;
+const threshold = (): number => order[(process.env.ABR_LOG_LEVEL as Level) || 'info'] ?? 20;
 
 export function log(level: Level, msg: string, fields: Record<string, unknown> = {}): void {
-  if (order[level] < threshold) return;
+  if (order[level] < threshold()) return;
   const line = JSON.stringify({ ts: new Date().toISOString(), level, msg, ...fields });
   process.stderr.write(line + '\n');
 }

@@ -21,6 +21,21 @@ real Chromium.
 | At rest | Artifacts immutable + SHA-256 verified; optional AES-256-GCM with `ABR_ARTIFACT_KEY`; retention sweep (24h default) | unit |
 | Cancellation | Operator pause/resume/cancel; cancel closes the browser and stops postcondition waits | S19 |
 
+## The six agent tools (`abr mcp`)
+
+They are meant for a developer's own machine and start from other defaults than the 26 tools:
+
+- **This machine is open.** `localhost`, `127.0.0.0/8` and `::1` need no allow-list entry and no approval, on any
+  port. The rest of the private network and cloud metadata addresses stay blocked. A public page may not call a
+  service on this machine.
+- **Real websites.** Controls classified as an external side effect (pay, send, delete…) ask the person through the
+  client (MCP elicitation). If the client cannot ask, the action is not done. The classification reads English
+  labels only: "अभी खरीदें" is not recognised. `--max-level interact` forbids changes altogether.
+- **Commands.** `open` runs the project's own `dev`, `start` or `serve` script, or the `--start` commands given by the
+  person who configured the server. Neither the agent nor a page can supply a command.
+- **`inspect` with `js`** runs only on pages of this machine. **`upload`** takes only files inside `--app`.
+- `confirm()` is accepted on this machine and dismissed elsewhere, unless the agent says otherwise.
+
 ## Known gaps (honest list)
 
 - **Redirect-hop and network enforcement inside cross-origin iframes (OOPIFs) and workers** relies on
