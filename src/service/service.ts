@@ -1,3 +1,4 @@
+import { playwright } from '../provider/load.js';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { writeFileSync, readdirSync, statSync } from 'node:fs';
 import { basename, join } from 'node:path';
@@ -646,7 +647,7 @@ export class BrowserService {
           applied.push('reset');
         }
         if (input.device) {
-          const { devices } = await import('playwright');
+          const { devices } = await playwright();
           const d = devices[input.device];
           if (!d) throw new AbrError('INVALID_INPUT', `Unknown device "${input.device}"`);
           if (needCdp('device')) {

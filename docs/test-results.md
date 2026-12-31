@@ -2,7 +2,7 @@
 
 ## Agent tools (2026-12-31)
 
-With the security hardening merged (0.3.0): unit 31/31, integration 51 and 1 skipped, security 47 and 2 skipped. The
+With the security hardening merged (0.3.1): unit 32/32, integration 51 and 1 skipped, security 47 and 2 skipped. The
 skipped ones need an unprivileged user next to root; CI runs the `run_as` one in a separate step. 13 integration tests are for the
 six tools (`tests/integration/agent.test.ts`, one bug per button). On the React + Express app replies and times per
 click were the same before and after the hardening (260–490 ms).
