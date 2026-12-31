@@ -1,5 +1,5 @@
 import { existsSync, readFileSync, readdirSync } from 'node:fs';
-import { chromium } from 'playwright';
+import { playwright } from '../provider/load.js';
 import { CHROMIUM_HARDENING_ARGS } from '../provider/playwright.js';
 import type { ServerConfig } from '../session/manager.js';
 import { loadArtifactKey } from '../evidence/keys.js';
@@ -111,7 +111,7 @@ export async function verifyChromiumSandbox(): Promise<IsolationCheck> {
   const base = { id: 'chromium_sandbox_verified', required_for_production: true };
   let browser;
   try {
-    browser = await chromium.launch({ headless: true, chromiumSandbox: true, args: CHROMIUM_HARDENING_ARGS });
+    browser = await (await playwright()).chromium.launch({ headless: true, chromiumSandbox: true, args: CHROMIUM_HARDENING_ARGS });
   } catch (e) {
     return { ...base, status: 'FAIL', evidence: `Chromium did not start with its sandbox: ${(e as Error).message.split('\n')[0]}`, remedy: 'Run the server as an unprivileged user (not root) on a kernel with user namespaces or the setuid sandbox helper.' };
   }
