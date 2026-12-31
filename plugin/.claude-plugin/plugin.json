@@ -1,6 +1,6 @@
 {
   "name": "abr",
-  "version": "0.3.1",
+  "version": "0.3.2",
   "description": "Runs your app in a real browser. Each click reports what changed, what the backend answered, what went wrong, and the source line.",
   "mcpServers": {
     "abr": {
