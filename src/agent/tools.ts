@@ -13,7 +13,7 @@ import type { SessionManager } from '../session/manager.js';
 import type { NetworkRecord, Session, TabState } from '../session/session.js';
 import { sleep } from '../util/ids.js';
 import { clip, json, where } from './findings.js';
-import { hasClickHandler } from './handlers.js';
+import { hasClickHandler } from '../cdp/adapter.js';
 import { findLines, outline, show, type Outline } from './outline.js';
 import { requestLine, story } from './story.js';
 
@@ -309,7 +309,7 @@ export class AgentBrowser {
     } else if (tab.closed) now = s.activeTab();
     const after = await outline(s, now);
     const same = !popup && now === tab && result.status === 'success' && /^(click|dblclick)$/.test(step.do) && input.target?.ref && mutations === before.mutations && !s.network.some((r) => r.action_id === result.action_id);
-    const handler = same ? await hasClickHandler(s, tab, input.target!.ref!) : undefined;
+    const handler = same && tab.refs.get(input.target!.ref!)?.frame_id === 'main' ? await hasClickHandler(tab.page, input.target!.ref!) : undefined;
     const heading = result.status === 'success' ? title : `${title}: NOT DONE. ${result.error?.message ?? result.status}`;
     const st = await story({ title: heading, session: s, source: this.source, result, role, handler, before, after, mutations: mutations < 0 ? 1 : mutations - before.mutations, pending, server: this.app.since(since) });
     const failed = result.status !== 'success';

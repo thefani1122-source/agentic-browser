@@ -1,4 +1,5 @@
 import { EventEmitter } from 'node:events';
+import { AbrError } from '../contracts/types.js';
 import { newId, nowIso, sha256 } from '../util/ids.js';
 
 /**
@@ -111,8 +112,8 @@ export class ApprovalManager extends EventEmitter {
   /** Operator decision. Must only be reachable from the operator channel. */
   decide(id: string, decision: 'approved' | 'rejected', by: string, note?: string): ApprovalRequest {
     const a = this.get(id);
-    if (!a) throw new Error('approval not found');
-    if (a.status !== 'pending') throw new Error(`approval is ${a.status}, not pending`);
+    if (!a) throw new AbrError('APPROVAL_NOT_FOUND', 'approval not found');
+    if (a.status !== 'pending') throw new AbrError('APPROVAL_INVALID', `approval is ${a.status}, not pending`);
     a.status = decision;
     a.decided_at = nowIso();
     a.decided_by = by;

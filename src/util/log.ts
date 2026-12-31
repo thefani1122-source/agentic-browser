@@ -7,7 +7,8 @@ const threshold = (): number => order[(process.env.ABR_LOG_LEVEL as Level) || 'i
 
 export function log(level: Level, msg: string, fields: Record<string, unknown> = {}): void {
   if (order[level] < threshold()) return;
-  const line = JSON.stringify({ ts: new Date().toISOString(), level, msg, ...fields });
+  // Fields cannot overwrite ts, level or msg (a field named "level" once masked the log level).
+  const line = JSON.stringify({ ...fields, ts: new Date().toISOString(), level, msg });
   process.stderr.write(line + '\n');
 }
 

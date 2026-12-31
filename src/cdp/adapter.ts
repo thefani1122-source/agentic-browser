@@ -25,6 +25,8 @@ export const CDP_ALLOWLIST = new Set([
   'Fetch.enable',
   'Fetch.continueRequest',
   'Fetch.failRequest',
+  // Answers the session egress proxy's 407 challenge (see redirectGuard below).
+  'Fetch.continueWithAuth',
 ]);
 
 /** Test-only: allowed when ABR_ENABLE_TEST_HOOKS=1 so the crash-recovery path can be exercised for real. */
@@ -62,6 +64,12 @@ export class CdpPageAdapter {
       /** The code that sent a request: call frames with 0-based positions made 1-based. */
       onInitiator?: (url: string, method: string, stack: Array<{ url: string; line: number; column: number; fn: string }>) => void;
       onServerEvent?: (url: string, data: string) => void;
+      /**
+       * The session egress proxy's credentials. Chromium <= 153 drops proxy auth challenges when a
+       * Fetch client is enabled without handleAuthRequests, so the redirect guard must answer them.
+       * Credentials are only ever given to this proxy origin; every other challenge gets the default.
+       */
+      proxyAuth?: { origin: string; username: string; password: string };
     },
   ): Promise<CdpPageAdapter> {
     const session = await context.newCDPSession(page);
@@ -103,7 +111,19 @@ export class CdpPageAdapter {
           await a.send('Fetch.continueRequest', { requestId: ev.requestId }).catch(() => undefined);
         })();
       });
-      await a.send('Fetch.enable', { patterns: [{ urlPattern: '*', requestStage: 'Request' }] });
+      const proxyAuth = handlers.proxyAuth;
+      if (proxyAuth) {
+        session.on('Fetch.authRequired', (ev: { requestId: string; authChallenge: { source?: string; origin: string } }) => {
+          const ours = ev.authChallenge.source === 'Proxy' && ev.authChallenge.origin === proxyAuth.origin;
+          void a
+            .send('Fetch.continueWithAuth', {
+              requestId: ev.requestId,
+              authChallengeResponse: ours ? { response: 'ProvideCredentials', username: proxyAuth.username, password: proxyAuth.password } : { response: 'Default' },
+            })
+            .catch(() => undefined);
+        });
+      }
+      await a.send('Fetch.enable', { patterns: [{ urlPattern: '*', requestStage: 'Request' }], handleAuthRequests: !!proxyAuth });
     }
     return a;
   }
@@ -158,5 +178,41 @@ export class CdpPageAdapter {
 
   async detach(): Promise<void> {
     await this.session.detach().catch(() => undefined);
+  }
+}
+
+/**
+ * Does anything in the page listen for a click on this control? Asked only after a click that did
+ * nothing, to tell "not wired up" from "ran, with no visible effect" (copy to clipboard).
+ * A fixed read-only question on its own session: Runtime stays off the allow-list, and the ref is the only input.
+ * undefined: something further up listens for everything, so the answer cannot be known.
+ */
+export async function hasClickHandler(page: Page, ref: string): Promise<boolean | undefined> {
+  const cdp = await page.context().newCDPSession(page).catch(() => undefined);
+  if (!cdp) return undefined;
+  const CLICK = /^(click|mouse(down|up)|pointer(down|up)|touch(start|end)|keydown|keyup|submit)$/;
+  const chain = `(() => { const c = []; for (let n = window.__abr_registry__.refs.get(${JSON.stringify(ref)}); n; n = n.parentNode || n.host) c.push(n); return c; })()`;
+  try {
+    // React keeps its handlers on the elements' props and one listener per event at the root.
+    const react = (await cdp.send('Runtime.evaluate', {
+      returnByValue: true,
+      expression: `(() => { let owned = false; for (const n of ${chain}) for (const k of Object.keys(n)) if (k.startsWith('__reactProps$')) { owned = true; if (Object.entries(n[k] || {}).some(([p, f]) => typeof f === 'function' && /^on(Click|Mouse(Down|Up)|Pointer(Down|Up)|Touch|Key|Submit)/.test(p))) return 'yes'; } return owned ? 'no' : 'other'; })()`,
+    })) as { result: { value?: string } };
+    if (react.result.value === 'yes') return true;
+    const length = ((await cdp.send('Runtime.evaluate', { returnByValue: true, expression: `${chain}.length` })) as { result: { value?: number } }).result.value ?? 0;
+    for (let i = 0; i < Math.min(length, 60); i++) {
+      const node = (await cdp.send('Runtime.evaluate', { expression: `${chain}[${i}]` })) as { result: { objectId?: string } };
+      if (!node.result.objectId) continue;
+      const { listeners } = (await cdp.send('DOMDebugger.getEventListeners', { objectId: node.result.objectId })) as { listeners: Array<{ type: string }> };
+      if (!listeners.some((l) => CLICK.test(l.type))) continue;
+      if (react.result.value === 'no') return false; // the root's own listener
+      // Near the control it is the control's; at the top it is delegation (jQuery, htmx, analytics).
+      return i < length - 3 ? true : undefined;
+    }
+    return false;
+  } catch {
+    return undefined;
+  } finally {
+    await cdp.detach().catch(() => undefined);
   }
 }

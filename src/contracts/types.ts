@@ -120,6 +120,12 @@ export interface BrowserCapabilities {
   supported: string[];
   unsupported: Array<{ capability: string; reason: string }>;
   mode: { location: 'local' | 'remote'; headless: boolean; profile: 'ephemeral' | 'persistent' };
+  /**
+   * Whether this repository's adversarial security suite has been run on this engine. "not_tested"
+   * means the boundary is implemented with engine-independent layers (egress proxy, route layer)
+   * but has not been verified there; do not rely on it for untrusted sites.
+   */
+  verification: { security_suite: 'verified' | 'not_tested'; layers: string[]; note: string };
 }
 
 export interface AcceptanceCriterion {

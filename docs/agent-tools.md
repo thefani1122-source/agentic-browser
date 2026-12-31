@@ -43,7 +43,7 @@ If the app runs already, open its url. Its log is then unknown, unless you pass 
 ```ts
 import { AgentBrowser, DEFAULT_SERVER_CONFIG, SessionManager } from 'agentic-browser-runtime';
 
-const manager = new SessionManager({ ...DEFAULT_SERVER_CONFIG, allow_loopback: true, max_level: 'external_side_effects' });
+const manager = new SessionManager({ ...DEFAULT_SERVER_CONFIG, allow_loopback: true, max_level: 'external_side_effects', write_guard: 'off' });
 const browser = new AgentBrowser(manager, { dir: '/path/to/app' });
 const { text } = await browser.call('open', {});
 await browser.close();

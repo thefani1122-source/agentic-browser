@@ -37,7 +37,7 @@ test('origin policy: allow-list, private network, metadata, schemes', async () =
   assert.equal(open.checkSync('http://10.0.0.5/', 'navigation')?.allowed, false, '* never includes private ranges');
   assert.equal(open.checkSync('http://localhost:8080/', 'navigation')?.allowed, false);
   assert.equal(open.checkSync('http://169.254.169.254/', 'navigation')?.allowed, false);
-  assert.equal((await open.check('http://localhost.localdomain.invalid/', 'navigation')).allowed, true, 'unresolvable hosts are left to the browser');
+  assert.equal((await open.check('http://localhost.localdomain.invalid/', 'navigation')).allowed, false, 'DNS failure fails closed (the old fail-open behaviour was a vulnerability)');
 
   const meta = new OriginPolicy({ allowed_origins: ['http://169.254.169.254'], block_private_network: false, subresources: 'allow_public' });
   assert.equal(meta.checkSync('http://169.254.169.254/', 'navigation')?.allowed, false, 'metadata stays denied even when listed');
@@ -97,4 +97,19 @@ test('approvals are bound to the exact action, single-use, and session-scoped', 
     /* wait past ttl */
   }
   assert.equal(short.get(e.approval_id)?.status, 'expired');
+});
+
+test('allow_loopback opens this machine and nothing else', async () => {
+  const cfg = { ...DEFAULT_POLICY, allowed_origins: ['*'], private_origins: [], allow_loopback: true };
+  const p = new SessionPolicy(cfg, { name: 'fixed', resolve: async () => ['10.0.0.9'] });
+  assert.deepEqual((await p.origin.checkDestination('localhost', 5173, ['http:'])).addresses, ['127.0.0.1', '::1'], 'no lookup for localhost');
+  assert.equal((await p.origin.check('http://127.0.0.1:4310/', 'navigation')).allowed, true);
+  assert.equal((await p.origin.check('ws://localhost:4310/', 'subresource')).allowed, true);
+  for (const u of ['http://10.0.0.5/', 'http://192.168.1.1/', 'http://169.254.169.254/', 'http://looks-public.example/']) assert.equal((await p.origin.check(u, 'navigation')).allowed, false, u);
+  assert.equal((await p.origin.checkDestination('192.168.1.1', 80, ['http:'])).allowed, false);
+  assert.equal(p.isTestOrigin('http://localhost:3000/api'), true, 'the write guard leaves it alone');
+  assert.equal(p.isTestOrigin('https://shop.example.com/'), false);
+  const off = new SessionPolicy({ ...cfg, allow_loopback: false }, { name: 'fixed', resolve: async () => ['127.0.0.1'] });
+  assert.equal((await off.origin.check('http://localhost:3000/', 'navigation')).allowed, false);
+  assert.equal(off.isTestOrigin('http://localhost:3000/'), false);
 });

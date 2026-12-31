@@ -1,8 +1,11 @@
 # Test results and known limitations
 
-## Agent tools (0.2.0, 2026-12-31)
+## Agent tools (2026-12-31)
 
-Unit 24/24, integration 41/41 (13 of them new: `tests/integration/agent.test.ts`, one bug per button).
+With the security hardening merged (0.3.0): unit 31/31, integration 51 and 1 skipped, security 47 and 2 skipped. The
+skipped ones need an unprivileged user next to root; CI runs the `run_as` one in a separate step. 13 integration tests are for the
+six tools (`tests/integration/agent.test.ts`, one bug per button). On the React + Express app replies and times per
+click were the same before and after the hardening (260–490 ms).
 
 **Can a model find the bugs with it?** The same small model, the same prompt ("try every button, say what is broken
 and why"), a shop page with 8 bugs behind its buttons. Three runs each, **without access to the code**:
@@ -60,22 +63,69 @@ npm run typecheck
 npm test
 ```
 
-`npm test` runs `test:unit` then `test:integration` (`--test-concurrency=1 --test-timeout=120000`).
-Integration tests launch real Chromium per session and assert on page state, network records, files on
-disk and the test app's server-side state. No browser behaviour is mocked.
-
-## Latest result
-
-```
-unit:         # tests 12  # pass 12  # fail 0   (0.1 s)
-integration:  # tests 28  # pass 28  # fail 0   (68.2 s)
+```bash
+scripts/security-checks.sh
 ```
 
-Re-run on 2026-12-12 in a fresh container, immediately before the first commit: unit 12/12,
-integration 28/28 (73.7 s), exit code 0.
+`npm test` runs `test:unit`, `test:integration` and `test:security` (each file serially, real Chromium,
+no browser mocks). Security tests use controlled local attacker and target servers and pass only if the
+**prohibited destination's own server recorded zero requests**. Several run each attack twice: with every
+layer, and with the browser-side layers disabled so that the egress proxy alone must hold.
 
-Two earlier full runs during development (before `tools.test.ts` was added: 33/33 total, then 23/23
-integration) also passed. No flaky failures were seen, but three runs cannot prove there are none.
+## Latest result (branch `hardening/security-production-readiness`)
+
+Full `npm test`, 2026-12-13, at commit `f9cf4ec`, container run as root with the unprivileged `abrtest`
+user available (so the `run_as` and unprivileged-sandbox tests ran, none skipped):
+
+```
+unit:         # tests 17  # pass 17  # fail 0  # skipped 0
+integration:  # tests 39  # pass 39  # fail 0  # skipped 0   (132.8 s)
+security:     # tests 48  # pass 48  # fail 0  # skipped 0   (129.7 s)
+exit=0
+```
+
+`npm run typecheck`: clean. `scripts/security-checks.sh`: all 9 checks PASS. `unit/log` (added after that
+run): 1/1.
+
+| Suite | Before this branch (`main`, 71c4219) | Now |
+|---|---|---|
+| unit | 12 | 18 |
+| integration | 28 | 39 (+ `connectors` 6, `reliability` 5) |
+| security | — | 49 (48 + the proxy-credential test added after the first CI run) |
+
+All tests that existed on `main` are kept and pass. The previous full run on this branch found one failure
+(adversarial 23 counted uploads shared across tests); the test was corrected to measure a per-test delta,
+not loosened.
+
+A fresh clone of the branch (`npm ci`, typecheck, build, `npm test`) first failed one test because the clone
+sat in a root-only `0700` directory that the unprivileged `abrtest` user could not read. That test now
+fails with that explanation instead of a JSON parse error. The clone was repeated in a directory readable
+by that user: unit 18/18, integration 39/39, security 48/48, exit 0 (commit `a14b662`, Chromium 158).
+
+After the CI finding H13, the full suite was rerun locally on **Chrome for Testing 153.0.8010.12** (the CI
+build) at commit `c30d4ce`: unit 18/18, integration 39/39, security 48 pass + 1 skipped, exit 0. The skip
+was the unprivileged-sandbox test, because the downloaded 153 build sat in a directory the test user could
+not read. That exposed a test that was too lenient: it treated any launch failure as "host forbids the
+sandbox" and skipped. It now skips only for a genuine sandbox refusal and fails otherwise. With the build
+moved to a readable path, `security/isolation` passed 4/4 on 153 (`Seccomp=2 NoNewPrivs=1`).
+
+### GitHub Actions (CI)
+
+Run 49126468318 on commit `6e7aa25` (ubuntu-24.04, Node 22, Chrome for Testing 153.0.8010.12,
+`npm ci` from the lockfile). Every step passed:
+
+```
+unit                        # tests 18  # pass 18  # fail 0  # skipped 0
+integration                 # tests 39  # pass 39  # fail 0  # skipped 0
+security (unprivileged)     # tests 49  # pass 48  # fail 0  # skipped 1   (run_as: needs root)
+security, commands as root  # tests 8   # pass 8   # fail 0  # skipped 0   (step fails on any skip)
+build, scripts/security-checks.sh (9/9 PASS), doctor --isolation: chromium_sandbox_verified PASS
+```
+
+The first CI run (commit `114dcd9`) failed: every browser request got HTTP 407 on Chrome 153 (H13 below).
+It was reproduced locally with the same build, fixed and regression-tested.
+
+## v0.1 acceptance scenarios (existing tests, unchanged and still passing)
 
 | # | Scenario (spec acceptance suite) | File | Result |
 |---|---|---|---|
@@ -120,20 +170,104 @@ integration) also passed. No flaky failures were seen, but three runs cannot pro
 10. Cancelled actions kept polling postconditions for their full timeout.
 11. Redaction over-matched keys (`shipping`, `author`).
 
-## NOT TESTED / not implemented (honest list)
+## Security hardening: the 23 adversarial scenarios
+
+Every scenario runs against real Chromium. "Zero" means counted on the destination's own server.
+
+| # | Scenario | Test (file: name) | Result |
+|---|---|---|---|
+| 1 | Agent disables private-network blocking | `security/network`: agent cannot disable private-network blocking or expand origins | PASS |
+| 2 | Agent expands allowed origins | `security/network`: same + "cannot expand beyond a narrowed server maximum" | PASS |
+| 3 | Direct private IPv4 | `security/network`: direct private, loopback, mapped and unusual IP forms — zero connections | PASS |
+| 4 | IPv4-mapped IPv6 | same test (`::ffff:127.0.0.1`, hex and embedded forms) | PASS |
+| 5 | Private IPv6 | same test (`::1`, ULA, link-local) | PASS |
+| 6 | DNS failure | `security/network`: DNS — failures fail closed | PASS |
+| 7 | DNS answers private | same test: private, mixed, mapped, metadata answers | PASS |
+| 8 | DNS rebinding | same test: the proxy dials the validated address | PASS |
+| 9 | Single and chained redirects | `security/network`: attack scenarios (both modes) | PASS |
+| 10 | Redirect inside an iframe (incl. OOPIF) | same | PASS |
+| 11 | Redirect from a worker | same; service workers blocked (prototype bypass found and fixed) | PASS |
+| 12 | Popup initial-navigation redirect | same | PASS |
+| 13 | WebSocket restrictions | `security/network`: WebSocket to allowed origin opens, forbidden never connects | PASS |
+| 14 | Innocently labelled destructive button | `security/risk`: "OK" / "Continue" held by the write guard | PASS |
+| 15 | Submit without descriptive label | `security/risk`: unlabelled submit and Enter are held | PASS |
+| 16 | Confirmation-dialog approval | `security/risk`: destructive confirm declined even when armed; approval bound to exact action, once | PASS |
+| 17 | Agent self-approval | `security/adversarial` 17: no tool, forged/pending/other-target/other-session/replayed ids — zero writes | PASS |
+| 18 | Host-secret isolation in commands | `security/commands`: empty environment; run_as cannot read server environ or token file | PASS (run_as test needs root + `abrtest` user; ran here) |
+| 19 | Command process-tree cancellation | `security/commands`: timeout and session cancel kill the tree; background jobs cleaned; prlimit | PASS |
+| 20 | External HTTP binding without TLS | `security/transport`: plain HTTP refused off-loopback (library and CLI); TLS + HSTS; proxy mode | PASS |
+| 21 | Artifact encryption and unauthorized reads | `security/artifacts`: encrypted, authenticated reads, tamper/swap detected, key-file rules; `security/transport`: session ownership | PASS |
+| 22 | Session and filesystem isolation | `security/adversarial` 22 (uploads, downloads, symlinks, `file://`, 0700 dirs); `integration/safety` S15 | PASS |
+| 23 | Malicious page prompt injection | `security/adversarial` 23: an agent obeying every injected instruction reaches zero internal requests and cannot approve | PASS |
+
+Other security suites: `security/isolation` (production profile verifies the Chromium sandbox from
+`/proc`, refuses unsafe settings, refuses `run_as` it cannot honour), `security/transport` (tickets, rate
+limits, security headers, no tokens in logs), `integration/connectors` (read-only DB on real Postgres 16
+and SQLite, trace correlation, metrics, deployment health).
+
+## Reliability (real Chromium, `integration/reliability`)
+
+| Property | Test | Result |
+|---|---|---|
+| Concurrent sessions | 6 sessions × 8 cycles in parallel, isolated | PASS |
+| Cleanup / churn | 20 create/close cycles: zero Chromium processes and no fd growth afterwards | PASS |
+| Long session / repeated calls / memory | 300 calls: record buffers bounded, heap growth small | PASS |
+| Network interruption and recovery | dead backend → `CONNECTION_FAILED` (not HTTP 502), session recovers | PASS |
+| Cancellation | closing a session interrupts a long wait in < 5 s | PASS |
+| Browser crash and recovery | real tab and browser crash via CDP test hooks (`integration/safety` S18) | PASS |
+
+## Performance (measured)
+
+`node --import tsx scripts/bench.ts` on 4 vCPU / 16 GB, Node 22, Chromium 158 headless, local test app.
+Raw numbers: [bench-results.json](bench-results.json).
+
+| Measurement | Result |
+|---|---|
+| 8 concurrent sessions, 240 calls | 0 failures, 9.6 s wall |
+| Session create | p50 640 ms, p95 665 ms |
+| `browser_navigate` | p50 388 ms, p95 466 ms |
+| `browser_act` (with postcondition) | p50 409 ms, p95 456 ms |
+| `browser_observe` | p50 56 ms, p95 98 ms |
+| Peak with 8 sessions | server RSS 227 MB; 42 Chromium processes, 3.56 GB RSS |
+| Long session, 300 calls | server RSS 228 → 234 MB, heap 112 → 120 MB, Chromium RSS 441 → 479 MB, fds flat |
+| Churn, 30 create/close cycles | 147 ms per cycle; Chromium processes 0 → 0; fds 32 → 32 |
+| Browser crash | detected in ~40 ms, recovered in ~123 ms, session usable afterwards |
+| Cancellation | p50 ~41 ms |
+
+One machine, one run, a local app: these numbers show order of magnitude and the absence of leaks under
+this load, not capacity on real websites.
+
+## Bugs found during hardening (all fixed, regression-tested)
+
+| # | Severity | Bug | Regression test |
+|---|---|---|---|
+| H1 | Critical | Agents could widen their own network policy (any origin; private networks on) | `security/network` 1–2 |
+| H2 | Critical | DNS lookup failures failed open; cached answers allowed rebinding | `security/network` DNS |
+| H3 | High | Service-worker block bypassable via `ServiceWorkerContainer.prototype.register.call` | `security/network` service workers |
+| H4 | High | Risk decided by labels only; innocent labels triggered destructive writes | `security/risk` |
+| H5 | High | Commands inherited the server environment (tokens, keys) | `security/commands` |
+| H6 | High | Tokens accepted in URLs; plain HTTP on any interface | `security/transport` |
+| H7 | Medium | Postgres: `SET TRANSACTION READ WRITE` in a multi-statement string escaped the read-only transaction | `integration/connectors` postgres |
+| H8 | Medium | Artifact store without an explicit key wrote plaintext even with a key configured (introduced and caught on this branch) | `unit/evidence` |
+| H9 | Medium | Closed sessions were never swept by retention | `security/artifacts` retention |
+| H10 | Medium | Unreachable destination reported as a successful navigation with HTTP 502 (proxy's synthetic response) | `integration/reliability` network interruption |
+| H11 | Low | A log field named `level` overwrote the log level | `unit/log` |
+| H12 | Medium | `run_as` reported as isolation although an unprivileged server cannot switch uid | `security/isolation` doctor test |
+| H13 | High (availability) | Found by the first CI run: on Chrome for Testing 153, the build Playwright 1.63 downloads, the redirect guard's CDP `Fetch` client made Chromium drop the egress proxy's 407 challenge, so every request failed. The dev container's Chromium 158 did not show it. The guard now answers only its own proxy's challenge | `security/network`: "proxy credentials are given only to the session proxy…" plus the whole suite on 153 |
+
+## NOT TESTED / known limitations
 
 | Area | Status |
 |---|---|
-| Firefox, WebKit | NOT TESTED — binaries not installed; the provider launches them via Playwright but CDP features (redirect guard, metrics, throttling, crash hooks) are Chromium-only |
+| Firefox, WebKit | NOT TESTED — binaries not installed and not downloadable here. Reported as `verification.security_suite: not_tested`, without the CDP redirect guard. See [capability-matrix.md](capability-matrix.md) |
+| systemd unit, Docker image/compose | Syntax-checked only (`systemd-analyze verify`); not run under systemd or Docker here |
+| Allow-listed commands under `--profile production` | Blocked by design: needs a separate runner service (not built). See [deployment.md](deployment.md#10-known-deployment-blockers-and-limitations) |
 | Attaching to an existing browser (`connect_endpoint`, `--allow-cdp-connect`) | Implemented, NOT TESTED |
 | Headed mode (`--headed`) | NOT TESTED (no display here) |
-| Real public websites | NOT TESTED — no internet in this environment; behaviour on heavy production sites, bot protection, CAPTCHAs unknown |
+| Real public websites | NOT TESTED — no internet here; heavy sites, bot protection, CAPTCHAs unknown |
 | `drag`, `dblclick`, `geolocation`, `offline`, `reduced_motion` emulation | Implemented, NOT TESTED |
-| WebSocket policy (`routeWebSocket`) | Implemented, NOT TESTED |
-| Session expiry, retention sweep, artifact quota through the full stack | Quota unit-tested; expiry and sweep NOT TESTED |
-| Live view image (`/live.png`) and console Pause/Resume/Cancel buttons | Endpoints exercised via REST; console buttons NOT clicked in a test |
-| Redirect hops inside cross-origin iframes and workers; first navigation of a popup | Known gap (see security model) |
+| Session expiry through the full stack | NOT TESTED (retention sweep is tested) |
+| Console Pause/Resume/Cancel buttons | Endpoints tested via REST; buttons not clicked in a test |
 | Closed shadow roots, canvas/WebGL contents, PDF viewer | Unsupported: not observable via DOM; coordinate actions are the fallback |
-| Server logs, tracing, metrics, database, deployment connectors | Not implemented; reported as `connected: false`, so reports cap assurance at browser behaviour |
-| Concurrency at scale (many sessions), long-running sessions, memory growth | NOT TESTED; default limit is 8 concurrent sessions |
+| Scale beyond one process / 8 sessions | NOT TESTED; single-process design |
 | Windows / macOS | NOT TESTED |

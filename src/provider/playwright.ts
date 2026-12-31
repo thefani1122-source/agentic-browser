@@ -45,6 +45,20 @@ const CDP_CAPABILITIES = [
   'timezone_emulation',
 ];
 
+/**
+ * Chromium flags that keep traffic inside the egress proxy (docs/security-model.md):
+ *  - WebRTC may only use proxied transports (no direct UDP, no local IP discovery);
+ *  - the browser resolves no hostnames itself: everything goes to the per-context proxy, which
+ *    resolves and validates. 127.0.0.1 stays resolvable so the proxy itself can be reached.
+ */
+export const CHROMIUM_HARDENING_ARGS = [
+  '--force-webrtc-ip-handling-policy=disable_non_proxied_udp',
+  '--webrtc-ip-handling-policy=disable_non_proxied_udp',
+  '--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE 127.0.0.1',
+  '--disable-quic',
+  '--disable-background-networking',
+];
+
 export class PlaywrightProvider implements BrowserProvider {
   readonly name = 'playwright';
 
@@ -56,7 +70,10 @@ export class PlaywrightProvider implements BrowserProvider {
       // Playwright launches Chromium with --remote-debugging-pipe: no TCP debugging port is exposed.
       const browser = await pw[options.engine].launch({
         headless: options.headless,
-        args: options.args,
+        args: [...(options.engine === 'chromium' ? CHROMIUM_HARDENING_ARGS : []), ...(options.args ?? [])],
+        // Playwright's default is chromiumSandbox:false (adds --no-sandbox). ABR passes the server's
+        // setting explicitly; production profiles require true (see src/isolation/).
+        chromiumSandbox: options.chromiumSandbox ?? false,
         executablePath,
         downloadsPath: options.downloadsPath,
         // Never inherit proxy credentials or env proxies from the host implicitly.
@@ -99,7 +116,21 @@ export class PlaywrightProvider implements BrowserProvider {
       for (const c of CDP_CAPABILITIES) unsupported.push({ capability: c, reason: `requires CDP; not available on ${handle.engine}` });
     }
     unsupported.push({ capability: 'webdriver_bidi', reason: 'adapter not implemented (future, see docs/architecture.md)' });
+    const verification: BrowserCapabilities['verification'] =
+      handle.engine === 'chromium'
+        ? {
+            security_suite: 'verified',
+            layers: ['egress_proxy', 'route_layer', 'cdp_redirect_guard', 'chromium_hardening_flags', 'service_worker_guard', 'write_guard'],
+            note: 'tests/security runs against Chromium: network boundary, redirects, workers, popups, WebSockets, service workers, write guard. See docs/capability-matrix.md.',
+          }
+        : {
+            security_suite: 'not_tested',
+            layers: ['egress_proxy', 'route_layer', 'service_worker_guard', 'write_guard'],
+            note: `The security suite has not been run on ${handle.engine}. The CDP redirect guard and Chromium hardening flags do not exist here; the egress proxy is the only layer that also covers DNS/WebRTC behaviour, and it is unverified on this engine.`,
+          };
+    if (handle.engine !== 'chromium') unsupported.push({ capability: 'cdp_redirect_guard', reason: 'needs CDP (Chromium only)' });
     return {
+      verification,
       engine: handle.engine,
       version: handle.version,
       provider: this.name,

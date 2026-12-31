@@ -7,7 +7,8 @@ import { elementFn } from '../observation/inpage.js';
 import { isLoopbackUrl } from '../policy/origin.js';
 import { classifyRisk, isRetrySafe } from '../policy/risk.js';
 import type { RiskClass } from '../policy/policy.js';
-import type { Session, TabState } from '../session/session.js';
+import type { ActionGuard, Session, TabState } from '../session/session.js';
+import type { BindingInput } from '../policy/approvals.js';
 import { nowIso, shortId, sleep, truncate } from '../util/ids.js';
 import { describeTarget, resolveTarget, ResolveError, type Resolved } from './target.js';
 
@@ -182,6 +183,59 @@ async function pickFromList(page: Page, h: ElementHandle, value: string, timeout
   throw new AbrError('OPTION_NOT_FOUND', `Opened the control, but no option "${value}" appeared`, { hint: offered.length ? `Offered: ${offered.slice(0, 15).map((o) => o.trim()).join(', ')}` : 'It shows no elements with the role option; click it, look, and click the entry.' });
 }
 
+/**
+ * The action's behaviour needed more than its label suggested: it tried to write to a non-test
+ * origin, or opened a confirm dialog whose text is riskier than the action. Those requests were
+ * aborted (or the dialog declined) before anything reached the server. Below
+ * "external_side_effects" that is final; at that level a human approval bound to this exact action
+ * is requested, and repeating the call with approval_id lets the writes and the dialog through.
+ */
+function behaviourVerdict(
+  session: Session,
+  input: ActInput,
+  labelReasons: string[],
+  guard: ActionGuard,
+  binding: BindingInput,
+  summary: () => string,
+  result: ActionResult,
+  tabId: string,
+): { status: ActionStatus; error: { code: string; message: string; hint?: string; recoverable?: boolean } } | undefined {
+  const parts: string[] = [];
+  if (guard.held.length) {
+    const list = guard.held.slice(0, 5).map((w) => `${w.method} ${w.url}`).join(', ');
+    parts.push(`it sent ${guard.held.length} write request(s) to non-test origins (${list}${guard.held.length > 5 ? ', …' : ''})`);
+  }
+  if (guard.refusedDialog) parts.push(`it opened a confirmation dialog classified "${guard.refusedDialog.risk}": "${guard.refusedDialog.message}"`);
+  result.risk = 'external';
+  result.retry_safe = false;
+  (result as ActionResult & { blocked_writes?: unknown }).blocked_writes = guard.held;
+  result.warnings.push('The input was performed in the page, but the requests listed were aborted in the browser before reaching any server' + (guard.refusedDialog ? ' and the dialog was declined' : '') + '. Page state may reflect the attempt; re-observe before retrying.');
+  const why = parts.join('; ');
+  if (!session.policy.allows('external')) {
+    return {
+      status: 'blocked_by_policy',
+      error: {
+        code: 'WRITE_BLOCKED',
+        message: `The action's behaviour is an external side effect: ${why}. Session level "${session.policy.config.level}" does not allow it.`,
+        hint: 'Writes to origins outside the operator test origins need permission_level "external_side_effects" and a human approval.',
+        recoverable: false,
+      },
+    };
+  }
+  const reasons = [...(guard.held.length ? guard.held.map((w) => w.reason) : []), ...(guard.refusedDialog?.reasons ?? []), ...labelReasons];
+  const a = session.approvals.request({ ...binding, task_id: session.taskId, summary: `${summary()}: ${why}`.slice(0, 600), risk_reasons: reasons.slice(0, 12) });
+  session.timeline.append('approval_requested', { approval_id: a.approval_id, summary: a.summary, trigger: 'behaviour' }, { tab_id: tabId, action_id: guard.action_id });
+  result.approval = { approval_id: a.approval_id, status: a.status, summary: a.summary };
+  return {
+    status: 'needs_approval',
+    error: {
+      code: 'APPROVAL_REQUIRED',
+      message: `This action turned out to be an external side effect: ${why}. Nothing reached the server. A human must approve it.`,
+      hint: 'Ask the operator to approve it, then repeat the same call (same page, target and value) with approval_id.',
+    },
+  };
+}
+
 export async function act(session: Session, input: ActInput): Promise<ActionResult> {
   return session.exclusive(() => actInner(session, input));
 }
@@ -280,7 +334,21 @@ async function actInner(session: Session, input: ActInput): Promise<ActionResult
   const riskInput = {
     action: resolved?.kind === 'point' ? (input.action === 'hover' ? 'mouse_move' : 'mouse_click') : input.action === 'press' && !pressSubmits ? 'type' : input.action,
     labels,
-    element: { tag: facts.tag as string, role: facts.role as string, type: facts.type as string, inForm: !!facts.inForm, formSubmitLabels: (facts.formSubmitLabels as string[]) ?? [], href: facts.href as string },
+    element: {
+      tag: facts.tag as string,
+      role: facts.role as string,
+      type: facts.type as string,
+      inForm: !!facts.inForm,
+      formSubmitLabels: (facts.formSubmitLabels as string[]) ?? [],
+      href: facts.href as string,
+      formMethod: facts.formMethod as string | undefined,
+      formAction: facts.formAction as string | undefined,
+      formCrossOrigin: !!facts.formCrossOrigin,
+      formHasPassword: !!facts.formHasPassword,
+      context: (facts.context as string[]) ?? [],
+      linkTarget: facts.linkTarget as string | undefined,
+      download: !!facts.download,
+    },
     side_effect_policy: session.policy.config.side_effect_policy,
     declared: input.declared_risk,
   };
@@ -297,15 +365,33 @@ async function actInner(session: Session, input: ActInput): Promise<ActionResult
       recoverable: false,
     });
   }
+  const binding = {
+    session_id: session.id,
+    page_url: page.url(),
+    action: input.action,
+    target: input.target ?? null,
+    resolved: { role: facts.role ?? null, name: facts.name ?? null, tag: facts.tag ?? null },
+    value: input.value ?? input.values?.join('\u0000') ?? input.key,
+  };
+  const approvalSummary = () => `${input.action} ${facts.role ?? facts.tag ?? 'element'} "${truncate(String(facts.name ?? ''), 60)}" on ${new URL(page.url()).origin}${input.value ? ' (with a value)' : ''}`;
+  let approved = false;
+  // An approval_id is honoured (and consumed) whatever the label classification said: approvals are
+  // also created after the fact, when the action's behaviour (a write, a confirm dialog) needed one.
+  if (input.approval_id && risk.risk !== 'external') {
+    const r = session.approvals.consume(input.approval_id, binding);
+    if (!r.ok) {
+      if (r.status === 'pending') {
+        const a = session.approvals.get(input.approval_id)!;
+        result.approval = { approval_id: a.approval_id, status: a.status, summary: a.summary };
+        return finish('needs_approval', { code: 'APPROVAL_PENDING', message: 'A human has not decided on this approval yet', hint: 'Poll browser_session_inspect or wait; do not retry in a tight loop.' });
+      }
+      return finish('blocked_by_policy', { code: 'APPROVAL_INVALID', message: r.reason, recoverable: false });
+    }
+    approved = true;
+    warnings.push(`Executed under human approval ${input.approval_id}.`);
+    session.timeline.append('approval_consumed', { approval_id: input.approval_id }, { tab_id: tab.id, action_id });
+  }
   if (risk.risk === 'external') {
-    const binding = {
-      session_id: session.id,
-      page_url: page.url(),
-      action: input.action,
-      target: input.target ?? null,
-      resolved: { role: facts.role ?? null, name: facts.name ?? null, tag: facts.tag ?? null },
-      value: input.value ?? input.values?.join('\u0000') ?? input.key,
-    };
     if (input.approval_id) {
       const r = session.approvals.consume(input.approval_id, binding);
       if (!r.ok) {
@@ -316,10 +402,11 @@ async function actInner(session: Session, input: ActInput): Promise<ActionResult
         }
         return finish('blocked_by_policy', { code: 'APPROVAL_INVALID', message: r.reason, recoverable: false });
       }
+      approved = true;
       warnings.push(`Executed under human approval ${input.approval_id}.`);
       session.timeline.append('approval_consumed', { approval_id: input.approval_id }, { tab_id: tab.id, action_id });
     } else {
-      const summary = `${input.action} ${facts.role ?? facts.tag ?? 'element'} "${truncate(String(facts.name ?? ''), 60)}" on ${new URL(page.url()).origin}${input.value ? ' (with a value)' : ''}`;
+      const summary = approvalSummary();
       const a = session.approvals.request({ ...binding, task_id: session.taskId, summary, risk_reasons: risk.reasons });
       session.timeline.append('approval_requested', { approval_id: a.approval_id, summary }, { tab_id: tab.id, action_id });
       result.approval = { approval_id: a.approval_id, status: a.status, summary };
@@ -375,6 +462,8 @@ async function actInner(session: Session, input: ActInput): Promise<ActionResult
   );
   if (facts.type === 'password' && input.value) session.redactor.addLiteral(input.value);
   if (input.sensitive && input.value) session.redactor.addLiteral(input.value);
+  const guard: ActionGuard = { action_id, approved, risk: risk.risk, held: [] };
+  session.actionGuard = guard;
 
   try {
     const h = resolved?.kind === 'element' ? resolved.handle : undefined;
@@ -472,8 +561,13 @@ async function actInner(session: Session, input: ActInput): Promise<ActionResult
   } catch (e) {
     const c = e instanceof AbrError ? { status: abrStatus(e.code), code: e.code, message: e.message, hint: e.extra.hint } : classifyError(e, session);
     await session.settle(600).catch(() => undefined);
+    if (session.actionGuard === guard) session.actionGuard = undefined;
     result.events = correlate(session, startSeq, action_id);
     session.currentActionId = undefined;
+    if (guard.held.length || guard.refusedDialog) {
+      const blocked = behaviourVerdict(session, input, risk.reasons, guard, binding, approvalSummary, result, tab.id);
+      if (blocked) return finish(blocked.status, blocked.error);
+    }
     if (c.status === 'timed_out' && !result.retry_safe) warnings.push('This action is not retry-safe: it may already have had an effect. Re-observe and check before repeating it.');
     try {
       result.page_after = { url: session.redactor.url(page.url()), title: await page.title() };
@@ -486,6 +580,20 @@ async function actInner(session: Session, input: ActInput): Promise<ActionResult
   // ---- settle, postcondition, evidence
   if (input.settle) await input.settle(action_id);
   else await session.settle(Math.min(input.settle_ms ?? 1200, 10_000));
+  if (session.actionGuard === guard) session.actionGuard = undefined;
+  if (guard.held.length || guard.refusedDialog) {
+    const blocked = behaviourVerdict(session, input, risk.reasons, guard, binding, approvalSummary, result, tab.id);
+    if (blocked) {
+      result.events = correlate(session, startSeq, action_id);
+      session.currentActionId = undefined;
+      try {
+        result.page_after = { url: session.redactor.url(page.url()), title: await page.title() };
+      } catch {
+        /* page gone */
+      }
+      return finish(blocked.status, blocked.error);
+    }
+  }
   let status: ActionStatus = 'success';
   let err: { code: string; message: string; hint?: string } | undefined;
   if (input.expect?.length) {
@@ -563,7 +671,10 @@ export async function navigate(session: Session, input: { url?: string; op?: 'go
     if (op === 'goto') {
       if (!input.url) return done('failed', { code: 'INVALID_INPUT', message: 'url is required' });
       const d = await session.policy.origin.check(input.url, 'navigation');
-      if (!d.allowed) return done('blocked_by_policy', { code: 'ORIGIN_NOT_ALLOWED', message: d.reason, hint: `Allowed origins: ${session.policy.config.allowed_origins.join(', ')}` });
+      if (!d.allowed) {
+        session.timeline.append('policy_block', { url: session.redactor.url(input.url), kind: 'navigation', layer: 'navigation_precheck', reason: d.reason }, { tab_id: tab.id, action_id });
+        return done('blocked_by_policy', { code: 'ORIGIN_NOT_ALLOWED', message: d.reason, hint: `Allowed origins: ${session.policy.config.allowed_origins.join(', ')}` });
+      }
     }
     const startSeq = session.timeline.seq;
     session.currentActionId = action_id;
@@ -629,6 +740,16 @@ export async function navigate(session: Session, input: { url?: string; op?: 'go
         return done('blocked_by_policy', { code: 'ORIGIN_NOT_ALLOWED', message: `Navigation was blocked by the origin policy${res.events.policy_blocks[0] ? `: ${res.events.policy_blocks[0].reason} (${res.events.policy_blocks[0].url})` : ''}` });
       }
       if (/Timeout/i.test(msg)) return done('timed_out', { code: 'NAVIGATION_TIMEOUT', message: msg.split('\n')[0], hint: 'The page may still be usable; observe it.' });
+      let cause: string | undefined;
+      try {
+        const u = new URL(input.url ?? tab.page.url());
+        cause = session.egress.upstreamError(`${u.hostname.replace(/^\[|\]$/g, '')}:${u.port || (u.protocol === 'https:' ? 443 : 80)}`);
+      } catch {
+        /* no URL */
+      }
+      if (cause) {
+        return done('failed', { code: 'CONNECTION_FAILED', message: `Could not connect to the destination: ${cause.trim()}. It sent no HTTP response; this is a network/server availability problem, not an application error page.`, hint: 'Check that the server is up (browser_diagnostics deployment health), then retry.' });
+      }
       return done('failed', { code: 'NAVIGATION_FAILED', message: session.redactor.text(msg.split('\n')[0]) });
     }
     session.currentActionId = undefined;

@@ -1,0 +1,72 @@
+# systemd unit for the Agentic Browser Runtime (ABR).
+#
+# Install:
+#   useradd --system --home /var/lib/abr --shell /usr/sbin/nologin abr
+#   install -d -o abr -g abr -m 700 /var/lib/abr
+#   install -d -o root -g abr -m 750 /etc/abr
+#   openssl rand -hex 32 > /etc/abr/artifact.key && chown abr:abr /etc/abr/artifact.key && chmod 600 /etc/abr/artifact.key
+#   cp deploy/abr.service /etc/systemd/system/ && systemctl daemon-reload && systemctl enable --now abr
+#
+# The unit starts the server with --profile production: it refuses to start unless every required
+# isolation check passes (run `abr doctor --isolation` as the abr user to see them).
+# The artifact key lives in /etc/abr, outside the data directory and outside the repository.
+
+[Unit]
+Description=Agentic Browser Runtime
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=abr
+Group=abr
+WorkingDirectory=/opt/abr
+Environment=NODE_ENV=production
+Environment=ABR_DATA_DIR=/var/lib/abr
+Environment=ABR_ARTIFACT_KEY_FILE=/etc/abr/artifact.key
+Environment=PLAYWRIGHT_BROWSERS_PATH=/opt/abr/browsers
+# Loopback only; put a TLS-terminating proxy in front and pass --behind-tls-proxy, or use --tls-cert/--tls-key.
+ExecStart=/usr/bin/node /opt/abr/dist/src/interfaces/cli.js serve --profile production --chromium-sandbox --host 127.0.0.1 --port 8787
+Restart=on-failure
+RestartSec=5
+
+# Privileges. Chromium's renderer sandbox uses seccomp-bpf plus user namespaces; NoNewPrivileges does
+# not prevent that (the renderer sets no_new_privs itself). Do not add RestrictNamespaces=: Chromium
+# needs user/pid/net namespaces for its sandbox.
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+LockPersonality=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+
+# Filesystem: read-only system, private /tmp, writable data dir only.
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ReadWritePaths=/var/lib/abr
+ReadOnlyPaths=/etc/abr
+
+# Resource limits (cgroup). Tune to sessions x ~300 MiB per Chromium context.
+MemoryMax=4G
+MemorySwapMax=0
+CPUQuota=200%
+TasksMax=1024
+LimitNOFILE=65536
+
+# Optional OS egress filter as defence in depth behind the per-session egress proxy. Uncomment and
+# list the networks sessions may reach. The proxy remains the enforced layer.
+#IPAddressDeny=any
+#IPAddressAllow=localhost
+#IPAddressAllow=203.0.113.0/24
+
+[Install]
+WantedBy=multi-user.target

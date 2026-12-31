@@ -12,11 +12,16 @@ import {
 } from '../contracts/types.js';
 import { CdpPageAdapter } from '../cdp/adapter.js';
 import { ArtifactStore } from '../evidence/artifacts.js';
+import type { ArtifactKey } from '../evidence/keys.js';
 import { Timeline } from '../evidence/timeline.js';
 import { VITALS_INIT, pageFn } from '../observation/inpage.js';
 import type { ApprovalManager } from '../policy/approvals.js';
 import { isLoopbackUrl } from '../policy/origin.js';
-import { SessionPolicy, type SessionPolicyConfig } from '../policy/policy.js';
+import { EgressProxy } from '../network/egress-proxy.js';
+import { canonicalOrigin, type HostResolver } from '../policy/network.js';
+import { traceparentFor } from '../integrations/observability.js';
+import { SessionPolicy, type RiskClass, type SessionPolicyConfig } from '../policy/policy.js';
+import { classifyRisk, riskRank } from '../policy/risk.js';
 import { Redactor, type RedactionOptions } from '../policy/redact.js';
 import type { BrowserHandle, BrowserProvider, EngineName } from '../provider/types.js';
 import { newId, nowIso, shortId, sleep, truncate } from '../util/ids.js';
@@ -141,9 +146,103 @@ export interface SessionCreateOptions {
   connect_endpoint?: string;
   /** Extra scripts that run in every document before the page's own. */
   init_scripts?: string[];
+  /** How the effective network policy was derived (server / task grant / request / effective). */
+  network_layers?: unknown;
+  chromium_sandbox?: boolean;
+  /** Behavioural write guard (server config, never agent-controlled). See WriteGuardMode. */
+  write_guard?: WriteGuardMode;
+  /** Principal that created the session; other agent principals cannot see it. */
+  owner?: string;
+  /** Origins (from the operator's tracing connector) that receive a W3C traceparent header. */
+  trace_propagation_origins?: string[];
 }
 
 const MAX_RECORDS = 3000;
+
+/**
+ * Behavioural write guard (docs/security-model.md, "Side effects"). Labels can lie, so the runtime
+ * also watches what an action does: a request with a non-safe method (anything but GET, HEAD,
+ * OPTIONS) to an origin that is not an operator test origin is aborted in the browser before it
+ * leaves, unless the action carries a consumed human approval.
+ *  - "actions": writes made while an agent input action (and its settle window) is in progress.
+ *  - "strict":  also page-initiated writes outside any action (timers, background sync).
+ *  - "off":     label classification only (explicit operator opt-out; reported in the summary).
+ */
+export type WriteGuardMode = 'actions' | 'strict' | 'off';
+
+export interface HeldWrite {
+  method: string;
+  url: string;
+  resource_type: string;
+  reason: string;
+}
+
+/** Per-action guard state, set by the action engine around execution. */
+export interface ActionGuard {
+  action_id: string;
+  /** A human approval was consumed for this action: its writes and confirm dialogs may proceed. */
+  approved: boolean;
+  /** Risk already assessed for the action; a dialog only matters if it raises it. */
+  risk: RiskClass;
+  held: HeldWrite[];
+  refusedDialog?: { message: string; risk: RiskClass; reasons: string[] };
+}
+
+const SAFE_METHODS = new Set(['GET', 'HEAD', 'OPTIONS']);
+
+/**
+ * Test hook (ABR_ENABLE_TEST_HOOKS=1 and ABR_TEST_DISABLE_BROWSER_GUARDS=1 only): switch off the
+ * browser-level network guards (route interception, CDP redirect guard, navigation post-check,
+ * service-worker init script) so
+ * the adversarial suite can prove the egress proxy blocks on its own. Never set in production;
+ * the production profile refuses to start with test hooks enabled.
+ */
+/**
+ * Refuses service worker registration in every frame and realm. Playwright's serviceWorkers:
+ * 'block' only replaces navigator.serviceWorker.register on the instance, which page script can
+ * bypass with ServiceWorkerContainer.prototype.register.call(...) (found by the adversarial suite).
+ * This replaces the prototype method with a non-configurable, non-writable one that rejects.
+ * It is one layer: the route layer and the egress proxy also refuse "Service-Worker: script" fetches.
+ */
+const NO_SERVICE_WORKER_INIT = `(() => {
+  const C = globalThis.ServiceWorkerContainer;
+  if (!C || !C.prototype) return;
+  const refuse = function register() { return Promise.reject(new DOMException('Service worker registration is disabled by the browser runtime policy', 'SecurityError')); };
+  try { Object.defineProperty(C.prototype, 'register', { value: refuse, writable: false, configurable: false, enumerable: true }); } catch {}
+  try { if (navigator.serviceWorker && Object.prototype.hasOwnProperty.call(navigator.serviceWorker, 'register')) delete navigator.serviceWorker.register; } catch {}
+})();`;
+
+/**
+ * Fields masked (painted over) in every screenshot and live-view frame: passwords, payment card
+ * data, one-time codes, and fields whose name/id/autocomplete look secret, plus anything the page
+ * or operator marks with data-abr-mask / data-sensitive. Masking covers form fields; secrets shown
+ * as ordinary page text are not recognised visually (docs/security-model.md, "Artifacts").
+ */
+export const SENSITIVE_MASK_SELECTORS = [
+  'input[type=password]',
+  'input[autocomplete^="cc-" i]',
+  'input[autocomplete="one-time-code" i]',
+  'input[autocomplete="current-password" i]',
+  'input[autocomplete="new-password" i]',
+  'input[name*="card" i]',
+  'input[id*="card" i]',
+  'input[name*="cvv" i]',
+  'input[name*="cvc" i]',
+  'input[id*="cvv" i]',
+  'input[id*="cvc" i]',
+  'input[name*="otp" i]',
+  'input[name*="ssn" i]',
+  'input[name*="iban" i]',
+  'input[name*="secret" i]',
+  'input[name*="token" i]',
+  'input[name*="pin" i]:not([name*="ping" i]):not([name*="pinned" i])',
+  '[data-abr-mask]',
+  '[data-sensitive]',
+].join(', ');
+
+function browserGuardsDisabled(): boolean {
+  return process.env.ABR_ENABLE_TEST_HOOKS === '1' && process.env.ABR_TEST_DISABLE_BROWSER_GUARDS === '1';
+}
 const BODY_CAPTURE_LIMIT = 64 * 1024;
 const TEXTUAL = /json|text|xml|javascript|x-www-form-urlencoded|graphql/i;
 
@@ -172,6 +271,14 @@ export class Session {
   actionsCount = 0;
   observationsCount = 0;
   currentActionId?: string;
+  /** Set by the action engine while an input action executes and settles. */
+  actionGuard?: ActionGuard;
+  /** Writes blocked outside any action (strict mode), most recent last. */
+  readonly unattributedWrites: HeldWrite[] = [];
+  /** Commands running for this session; aborted (process group killed) when the session ends. */
+  readonly runningCommands = new Set<AbortController>();
+  /** When the session ended (retention is counted from here). */
+  closedAt?: number;
   inflight = 0;
   private requestCount = 0;
   traceState = { playwright: false, performance: false };
@@ -183,34 +290,51 @@ export class Session {
   private redirectBlocks = new Map<string, string>();
   private contextOptions!: BrowserContextOptions;
   private initiators: Array<{ url: string; method: string; stack: NonNullable<NetworkRecord['initiator']> }> = [];
+  /** Network enforcement below the browser: every context's traffic goes through it. */
+  readonly egress: EgressProxy;
+  readonly owner?: string;
 
   constructor(
     readonly opts: SessionCreateOptions,
     readonly dataDir: string,
     readonly provider: BrowserProvider,
     readonly approvals: ApprovalManager,
+    resolver?: HostResolver,
+    artifactKey?: ArtifactKey | null,
   ) {
     this.taskId = opts.task_id || newId('task');
     this.label = opts.label;
-    this.policy = new SessionPolicy(opts.policy);
+    this.owner = opts.owner;
+    this.policy = new SessionPolicy(opts.policy, resolver);
+    this.egress = new EgressProxy(() => this.policy.origin, {
+      onDecision: (e) => {
+        if (e.allowed) return;
+        this.timeline.append('policy_block', { url: `${e.kind === 'connect' ? 'tunnel' : 'http'}://${e.host}:${e.port}`, kind: 'egress', layer: 'egress_proxy', reason: e.reason }, { action_id: this.currentActionId });
+      },
+    });
     this.redactor = new Redactor({ ...opts.redaction });
     this.expiresAt = Date.now() + opts.policy.max_duration_ms;
     const root = join(dataDir, 'sessions', this.id);
     this.dirs = { root, artifacts: join(root, 'artifacts'), uploads: join(root, 'uploads'), downloads: join(root, 'downloads') };
     for (const d of Object.values(this.dirs)) mkdirSync(d, { recursive: true, mode: 0o700 });
     this.timeline = new Timeline(this.id, join(root, 'events.jsonl'));
-    this.artifacts = new ArtifactStore(this.dirs.artifacts, this.id, opts.policy.max_artifact_bytes);
+    this.artifacts = new ArtifactStore(this.dirs.artifacts, this.id, opts.policy.max_artifact_bytes, artifactKey);
     this.criteria = (opts.acceptance_criteria ?? []).map((text, i) => ({ id: `c${i + 1}`, text, status: 'NOT TESTED', evidence_refs: [] }));
   }
 
   // ---------------------------------------------------------------- lifecycle
 
+  private launchOptions() {
+    return { engine: this.opts.engine, headless: this.opts.headless, downloadsPath: this.dirs.downloads, chromiumSandbox: this.opts.chromium_sandbox };
+  }
+
   async start(allowConnect: boolean): Promise<void> {
+    await this.egress.start();
     if (this.opts.connect_endpoint) {
       if (!allowConnect) throw new AbrError('BLOCKED_BY_POLICY', 'Connecting to an existing browser is disabled on this server (--allow-cdp-connect)');
       this.browser = await this.provider.connect({ engine: 'chromium', endpoint: this.opts.connect_endpoint });
     } else {
-      this.browser = await this.provider.launch({ engine: this.opts.engine, headless: this.opts.headless, downloadsPath: this.dirs.downloads });
+      this.browser = await this.provider.launch(this.launchOptions());
     }
     this.capabilities = await this.provider.listCapabilities(this.browser);
     if (this.opts.connect_endpoint) this.capabilities.mode.location = 'remote';
@@ -250,9 +374,13 @@ export class Session {
       serviceWorkers: 'block',
       ignoreHTTPSErrors: false,
       bypassCSP: false,
+      // Layer 3 of the network boundary: all of this context's traffic, from every frame, worker,
+      // popup and redirect hop, goes through the session's egress proxy. No bypass list.
+      proxy: { server: this.egress.serverUrl, username: this.egress.username, password: this.egress.password },
     };
     const ctx = await this.provider.createContext(this.browser, this.contextOptions);
     this.context = ctx.context;
+    if (!browserGuardsDisabled()) await this.context.addInitScript({ content: NO_SERVICE_WORKER_INIT });
     await this.context.addInitScript({ content: VITALS_INIT });
     for (const content of this.opts.init_scripts ?? []) await this.context.addInitScript({ content });
     await this.context.route('**/*', (route) => this.onRoute(route));
@@ -296,7 +424,7 @@ export class Session {
       await this.provider.closeBrowser(this.browser).catch(() => undefined);
       this.tabs.clear();
       this.activeTabId = '';
-      this.browser = await this.provider.launch({ engine: this.opts.engine, headless: this.opts.headless, downloadsPath: this.dirs.downloads });
+      this.browser = await this.provider.launch(this.launchOptions());
       this.browser.browser.on('disconnected', () => this.onBrowserDisconnected());
       await this.openContext();
       this.state = 'active';
@@ -327,7 +455,9 @@ export class Session {
     if (this.state === 'closed' || this.state === 'cancelled' || this.state === 'expired') return;
     this.state = reason;
     this.closedReason = reason;
+    this.closedAt = Date.now();
     this.approvals.expireSession(this.id);
+    for (const ac of this.runningCommands) ac.abort();
     this.timeline.append('session_closed', { reason, actions: this.actionsCount, artifacts: this.artifacts.list().length });
     try {
       if (this.browser?.launched) await this.provider.closeBrowser(this.browser);
@@ -335,6 +465,7 @@ export class Session {
     } catch {
       /* already gone */
     }
+    await this.egress.stop().catch(() => undefined);
     await this.timeline.close();
   }
 
@@ -465,7 +596,8 @@ export class Session {
             this.pushConsole({ tab_id: tab.id, source: 'browser_log', level: e.level, text: `[${e.source}] ${this.redactor.text(truncate(e.text, 2000))}`, location: e.url ? this.redactor.url(e.url) : undefined });
           },
           // Playwright's route handler never sees redirect hops; the CDP Fetch interceptor does.
-          redirectGuard: (url, resourceType) => this.policy.origin.check(url, resourceType === 'Document' ? 'navigation' : 'subresource'),
+          redirectGuard: async (url, resourceType) => (browserGuardsDisabled() ? { allowed: true, reason: 'test hook: browser guards disabled' } : this.policy.origin.check(url, resourceType === 'Document' ? 'navigation' : 'subresource')),
+          proxyAuth: { origin: this.egress.serverUrl, username: this.egress.username, password: this.egress.password },
           onRedirectBlocked: (url, reason) => {
             this.redirectBlocks.set(url, `redirect to ${this.redactor.url(url)} blocked: ${reason}`);
             if (this.redirectBlocks.size > 200) this.redirectBlocks.delete(this.redirectBlocks.keys().next().value!);
@@ -528,6 +660,17 @@ export class Session {
       rec.ok = res.ok();
       rec.from_service_worker = res.fromServiceWorker();
       const headers = res.headers();
+      if (headers['x-abr-blocked'] && res.status() === 403) {
+        // A 403 synthesised by the egress proxy: the destination was never contacted.
+        let reason = headers['x-abr-blocked'];
+        try {
+          reason = decodeURIComponent(reason);
+        } catch {
+          /* keep raw */
+        }
+        rec.blocked_by_policy = `egress proxy: ${reason}`;
+        this.blockedRequests.set(res.request(), rec.blocked_by_policy);
+      }
       rec.mime = headers['content-type'];
       rec.response_headers = this.policy.config.allow_sensitive_data ? headers : this.redactor.headers(headers);
     });
@@ -541,7 +684,7 @@ export class Session {
         tab.revision++;
         this.timeline.append('navigation', { url: this.redactor.url(frame.url()) }, { tab_id: tab.id, action_id: this.currentActionId });
         // chrome-error:// is the browser's own page for a failed/blocked navigation: nothing loaded.
-        const d = frame.url().startsWith('chrome-error://') ? undefined : this.policy.origin.checkSync(frame.url(), 'navigation');
+        const d = frame.url().startsWith('chrome-error://') || browserGuardsDisabled() ? undefined : this.policy.origin.checkSync(frame.url(), 'navigation');
         if (d && !d.allowed) {
           this.timeline.append('policy_violation', { url: this.redactor.url(frame.url()), reason: d.reason, response: 'navigated to about:blank' }, { tab_id: tab.id });
           tab.correction = page
@@ -571,12 +714,21 @@ export class Session {
 
   private async onRoute(route: Route): Promise<void> {
     const req = route.request();
+    if (browserGuardsDisabled()) {
+      await route.fallback().catch(() => undefined);
+      return;
+    }
     const kind = req.isNavigationRequest() ? 'navigation' : 'subresource';
     let decision;
     try {
       // A public page must not reach services on this machine, even when local apps are allowed.
-      const from = kind === 'subresource' && this.policy.config.allow_loopback && isLoopbackUrl(req.url()) ? topUrl(req) : undefined;
-      decision = from && /^https?:/.test(from) && !isLoopbackUrl(from) ? { allowed: false, reason: 'a public page may not call an app on this machine' } : await this.policy.origin.check(req.url(), kind);
+      const from = kind === 'subresource' && this.policy.isLocalApp(req.url()) ? topUrl(req) : undefined;
+      if (from && /^https?:/.test(from) && !isLoopbackUrl(from)) decision = { allowed: false, reason: 'a public page may not call an app on this machine' };
+      else
+        decision =
+          String((await req.allHeaders().catch(() => req.headers()))['service-worker'] ?? '').toLowerCase() === 'script'
+            ? { allowed: false, reason: 'service worker registration is not allowed' }
+            : await this.policy.origin.check(req.url(), kind);
     } catch (e) {
       decision = { allowed: false, reason: `policy check failed: ${(e as Error).message}` };
     }
@@ -586,13 +738,71 @@ export class Session {
       await route.abort('blockedbyclient').catch(() => undefined);
       return;
     }
+    const held = this.writeGuardCheck(req.method(), req.url(), req.resourceType());
+    if (held) {
+      this.blockedRequests.set(req, held.reason);
+      // A held form POST is a navigation: aborting it would leave the frame on an error page and
+      // lose the form. A synthetic 204 answers it in the browser (a 204 never replaces the current
+      // document), so the page stays as it was and nothing reaches the server.
+      if (req.isNavigationRequest()) await route.fulfill({ status: 204, headers: { 'x-abr-write-held': '1' }, body: '' }).catch(() => route.abort('blockedbyclient').catch(() => undefined));
+      else await route.abort('blockedbyclient').catch(() => undefined);
+      return;
+    }
+    const prop = this.opts.trace_propagation_origins;
+    if (prop?.length) {
+      const o = canonicalOrigin(req.url());
+      if (o && prop.includes(o)) {
+        // Correlate backend spans/logs with the agent action that caused the request.
+        await route.fallback({ headers: { ...req.headers(), traceparent: traceparentFor(this.id, this.currentActionId) } }).catch(() => undefined);
+        return;
+      }
+    }
     await route.fallback().catch(() => undefined);
   }
 
+  get writeGuardMode(): WriteGuardMode {
+    return this.opts.write_guard ?? 'actions';
+  }
+
+  /**
+   * Decide whether a request is a write that must be held. Returns the held record (already logged)
+   * or undefined to let it through. Writes to operator test origins are never held here: there the
+   * label classification and the permission level govern, as before.
+   */
+  writeGuardCheck(method: string, url: string, resourceType: string): HeldWrite | undefined {
+    const mode = this.writeGuardMode;
+    if (mode === 'off') return undefined;
+    const m = method.toUpperCase();
+    if (SAFE_METHODS.has(m)) return undefined;
+    if (this.policy.isTestOrigin(url)) return undefined;
+    const g = this.actionGuard;
+    if (g?.approved) return undefined;
+    if (!g && mode !== 'strict') return undefined;
+    const rec: HeldWrite = {
+      method: m,
+      url: this.redactor.url(url),
+      resource_type: resourceType,
+      reason: g
+        ? `${m} to ${canonicalOrigin(url) ?? 'unknown origin'} during an agent action without human approval (not an operator test origin)`
+        : `${m} to ${canonicalOrigin(url) ?? 'unknown origin'} outside any approved action (write_guard "strict")`,
+    };
+    if (g) g.held.push(rec);
+    else {
+      this.unattributedWrites.push(rec);
+      if (this.unattributedWrites.length > 200) this.unattributedWrites.splice(0, 50);
+    }
+    this.timeline.append('write_blocked', { ...rec, layer: 'write_guard' }, { action_id: g?.action_id });
+    return rec;
+  }
+
   /** Returns when the decision is made: until then the page's socket is not open, so nothing it sends is lost. */
-  private onWebSocket(ws: WebSocketRoute): Promise<void> {
+  private async onWebSocket(ws: WebSocketRoute): Promise<void> {
     const url = ws.url();
-    return this.policy.origin.check(url, 'subresource').then((d) => {
+    if (browserGuardsDisabled()) {
+      ws.connectToServer();
+      return;
+    }
+    await this.policy.origin.check(url, 'subresource').then((d) => {
       if (!d.allowed) {
         this.timeline.append('policy_block', { url: this.redactor.url(url), kind: 'websocket', reason: d.reason });
         void ws.close({ code: 1008, reason: 'blocked by policy' }).catch(() => undefined);
@@ -655,7 +865,16 @@ export class Session {
     const blocked = this.blockedRequests.get(req) ?? (failure && /BLOCKED_BY_CLIENT/.test(failure) ? this.redirectBlocks.get(req.url()) : undefined);
     if (blocked) rec.blocked_by_policy = blocked;
     if (failure) {
-      rec.failure = blocked ? `blocked by policy: ${blocked}` : failure;
+      let cause: string | undefined;
+      if (!blocked) {
+        try {
+          const u = new URL(rec.url);
+          cause = this.egress.upstreamError(`${u.hostname.replace(/^\[|\]$/g, '')}:${u.port || (u.protocol === 'https:' ? 443 : 80)}`);
+        } catch {
+          /* not a URL */
+        }
+      }
+      rec.failure = blocked ? `blocked by policy: ${blocked}` : cause ? `${failure} (destination unreachable: ${cause.trim()})` : failure;
       this.timeline.append('request_failed', { request_id: rec.request_id, url: rec.url, failure: rec.failure, resource_type: rec.resource_type }, { tab_id: rec.tab_id, action_id: rec.action_id });
     } else if (rec.status && rec.status >= 400) {
       this.timeline.append('http_error', { request_id: rec.request_id, url: rec.url, status: rec.status, method: rec.method }, { tab_id: rec.tab_id, action_id: rec.action_id });
@@ -750,6 +969,20 @@ export class Session {
     if (armed) {
       accept = armed.accept;
       by = 'armed by agent';
+      // Accepting a confirm/prompt is the real side effect when a generic button ("OK") opens it.
+      // Classify the dialog's own text; if it raises the action's risk beyond what the session
+      // allows, or to "external" without a consumed approval, decline instead.
+      const g = this.actionGuard;
+      if (accept && d.type() !== 'alert' && !g?.approved && !this.policy.isLocalApp(tab.page.url())) {
+        const testScope = this.policy.config.side_effect_policy === 'test-data-only' && this.policy.isTestOrigin(tab.page.url());
+        const r = classifyRisk({ action: 'click', labels: [d.message()], side_effect_policy: testScope ? 'test-data-only' : 'real-world' });
+        const raises = riskRank(r.risk) > riskRank(g?.risk ?? 'interaction');
+        if (raises && (!this.policy.allows(r.risk) || r.risk === 'external')) {
+          accept = false;
+          by = `risk policy: dialog text classified "${r.risk}" (${r.reasons.join('; ')})`;
+          if (g) g.refusedDialog = { message: this.redactor.text(truncate(d.message(), 300)), risk: r.risk, reasons: r.reasons };
+        }
+      }
     } else {
       // Safe defaults: acknowledge alerts, decline confirms/prompts, allow leaving the page.
       accept = d.type() === 'alert' || d.type() === 'beforeunload';
@@ -811,13 +1044,13 @@ export class Session {
     return (await tab.page.evaluate(pageFn('pageState') as () => Record<string, unknown>)) as Record<string, unknown>;
   }
 
-  /** Capture a screenshot as an immutable artifact. Password fields are masked. */
+  /** Capture a screenshot as an immutable artifact. Sensitive fields (SENSITIVE_MASK_SELECTORS) are masked. */
   async screenshot(
     tab: TabState,
     opts: { kind: 'viewport' | 'full_page' | 'element'; element?: import('playwright').ElementHandle | import('playwright').Locator; action_id?: string; observation_id?: string; mask_selectors?: string[] },
   ): Promise<ArtifactMeta> {
     const page = tab.page;
-    const mask = [page.locator('input[type=password]'), ...(opts.mask_selectors ?? []).map((s) => page.locator(s))];
+    const mask = [page.locator(SENSITIVE_MASK_SELECTORS), ...(opts.mask_selectors ?? []).map((s) => page.locator(s))];
     let buf: Buffer;
     if (opts.kind === 'element' && opts.element) {
       buf = await opts.element.screenshot({ mask, timeout: this.policy.config.action_timeout_ms });
@@ -833,7 +1066,7 @@ export class Session {
       url: this.redactor.url(page.url()),
       action_id: opts.action_id,
       observation_id: opts.observation_id,
-      redaction: ['password_inputs_masked', ...(opts.mask_selectors?.length ? ['custom_mask'] : [])],
+      redaction: ['sensitive_fields_masked', ...(opts.mask_selectors?.length ? ['custom_mask'] : [])],
       visual:
         opts.kind === 'viewport'
           ? {
@@ -882,7 +1115,14 @@ export class Session {
       expires_at: new Date(this.expiresAt).toISOString(),
       permission_level: this.policy.config.level,
       allowed_origins: this.policy.config.allowed_origins,
+      private_origins: this.policy.config.private_origins,
+      test_origins: this.policy.config.test_origins,
       side_effect_policy: this.policy.config.side_effect_policy,
+      network_policy: this.opts.network_layers,
+      egress: { enforced_by: 'per-session proxy', ...this.egress.stats },
+      chromium_sandbox: !!this.opts.chromium_sandbox,
+      write_guard: { mode: this.writeGuardMode, unattributed_blocked: this.unattributedWrites.length },
+      artifacts_encrypted: this.artifacts.encrypted,
       tabs,
       active_tab_id: this.activeTabId,
       counters: {

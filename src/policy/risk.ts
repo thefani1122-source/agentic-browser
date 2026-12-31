@@ -13,7 +13,23 @@ export interface RiskInput {
   /** Accessible name / text / value of the target, and of the form's submit control if relevant. */
   labels: string[];
   /** Element facts gathered in the page. */
-  element?: { tag?: string; role?: string; type?: string; inForm?: boolean; formSubmitLabels?: string[]; href?: string };
+  element?: {
+    tag?: string;
+    role?: string;
+    type?: string;
+    inForm?: boolean;
+    formSubmitLabels?: string[];
+    href?: string;
+    /** Form behaviour (method, absolute action, whether it leaves the page's origin, password fields). */
+    formMethod?: string;
+    formAction?: string;
+    formCrossOrigin?: boolean;
+    formHasPassword?: boolean;
+    /** Text around the control: its dialog's title/description, form legend, nearest heading. */
+    context?: string[];
+    linkTarget?: string;
+    download?: boolean;
+  };
   side_effect_policy: 'test-data-only' | 'real-world';
   /** The caller may raise (never lower) the risk. */
   declared?: RiskClass;
@@ -35,8 +51,15 @@ const EXTERNAL_PATTERNS: Array<[RegExp, string]> = [
 const DELETE_PATTERN = /\b(delete|remove|destroy|erase|purge|wipe|drop)\b/i;
 const MUTATION_PATTERN = /\b(save|create|add|update|edit|rename|archive|restore|upload|import|approve|reject|register|sign up|signup)\b/i;
 const SUBMIT_TYPES = new Set(['submit', 'image']);
+/** Labels that say nothing about what happens: the surrounding context decides ("OK" in "Delete your account?"). */
+const GENERIC_LABEL = /^\s*(ok(ay)?|yes|y|confirm|continue|proceed|submit|done|next|go|apply|accept|agree|i agree|i'?m sure|do it|sure|got it|finish|complete|→|>|✓|✔)?\s*[.!]?\s*$/i;
+/** Controls that back out; context must not turn "Cancel" in a delete dialog into a delete. */
+const NEGATIVE_LABEL = /^\s*(cancel|no|close|back|keep|dismiss|not now|never ?mind|go back|stay|×|x)\s*[.!]?\s*$/i;
 
 const ORDER: RiskClass[] = ['none', 'interaction', 'mutation', 'external'];
+export function riskRank(r: RiskClass): number {
+  return ORDER.indexOf(r);
+}
 function max(a: RiskClass, b: RiskClass): RiskClass {
   return ORDER.indexOf(a) >= ORDER.indexOf(b) ? a : b;
 }
@@ -72,6 +95,31 @@ export function classifyRisk(input: RiskInput): RiskAssessment {
     if (isSubmitKey || input.element?.type === 'submit' || SUBMIT_TYPES.has(input.element?.type ?? '')) {
       labels.push(...(input.element?.formSubmitLabels ?? []));
     }
+    const own = input.labels.map((l) => l.trim()).filter(Boolean);
+    const ownText = own.join(' ');
+    const context = (input.element?.context ?? []).filter(Boolean);
+    const generic = own.every((l) => GENERIC_LABEL.test(l));
+    if (context.length && generic && !NEGATIVE_LABEL.test(ownText)) {
+      labels.push(...context);
+      reasons.push(`control label ${ownText ? `"${ownText.slice(0, 40)}"` : '(empty)'} is generic; classified by its context`);
+    }
+    const isSubmit = input.element?.type === 'submit' || SUBMIT_TYPES.has(input.element?.type ?? '') || (isSubmitKey && !!input.element?.inForm);
+    if (isSubmit && input.element?.formCrossOrigin) {
+      let origin = 'another origin';
+      try {
+        origin = new URL(input.element.formAction ?? '').origin;
+      } catch {
+        /* keep generic */
+      }
+      risk = max(risk, 'external');
+      reasons.push(`submits form data to ${origin}, a different origin than the page${input.element.formHasPassword ? ' (the form contains a password field)' : ''}`);
+    }
+    if (isSubmit && !ownText && !(input.element?.formSubmitLabels ?? []).some(Boolean) && (input.element?.formMethod ?? 'get') !== 'get') {
+      risk = max(risk, 'mutation');
+      reasons.push(`unlabelled submit of a ${String(input.element?.formMethod).toUpperCase()} form`);
+    }
+    if (input.element?.download) reasons.push('link downloads a file');
+    if (input.element?.linkTarget && input.element.linkTarget !== '_self') reasons.push(`link opens in "${input.element.linkTarget}"`);
     const text = labels.filter(Boolean).join(' | ');
     for (const [re, why] of EXTERNAL_PATTERNS) {
       if (re.test(text)) {

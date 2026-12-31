@@ -7,6 +7,8 @@
  */
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import { randomBytes } from 'node:crypto';
+import { appendFileSync, mkdirSync } from 'node:fs';
+import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 
 export const TEST_USER = { email: 'test@example.com', password: 'correct-horse-battery', name: 'Test User' };
@@ -283,16 +285,106 @@ export interface TestApp {
   reset(): void;
 }
 
-export async function startTestApp(port = 0, otherPort = 0): Promise<TestApp> {
+export interface TestAppOptions {
+  /**
+   * Write real observability output into this directory, as a backend would: app.log (JSON lines),
+   * traces.jsonl (OTLP/JSON, the OpenTelemetry Collector file-exporter format) and app.db (SQLite).
+   * The trace id comes from the request's W3C traceparent header when present.
+   */
+  observabilityDir?: string;
+}
+
+/** Minimal backend instrumentation for the test app (see TestAppOptions.observabilityDir). */
+class Observability {
+  readonly counters = new Map<string, number>();
+  db?: import('node:sqlite').DatabaseSync;
+  constructor(private dir?: string) {}
+  async init(): Promise<void> {
+    if (!this.dir) return;
+    mkdirSync(this.dir, { recursive: true });
+    const { DatabaseSync } = await import('node:sqlite');
+    this.db = new DatabaseSync(join(this.dir, 'app.db'));
+    this.db.exec(`CREATE TABLE IF NOT EXISTS users (email TEXT PRIMARY KEY, name TEXT, password_hash TEXT);
+CREATE TABLE IF NOT EXISTS orders (id INTEGER PRIMARY KEY AUTOINCREMENT, email TEXT, total_cents INTEGER, created_at TEXT);
+INSERT OR IGNORE INTO users VALUES ('${TEST_USER.email}', '${TEST_USER.name}', '$argon2id$v=19$m=65536$c2FsdHNhbHQ$ZmFrZWhhc2hmYWtlaGFzaA');`);
+  }
+  log(entry: Record<string, unknown>): void {
+    if (this.dir) appendFileSync(join(this.dir, 'app.log'), JSON.stringify({ ts: new Date().toISOString(), service: 'abr-testapp', ...entry }) + '\n');
+  }
+  span(s: { traceId: string; parentSpanId?: string; name: string; startMs: number; endMs: number; error?: string; attributes: Record<string, string | number> }): string {
+    const spanId = randomBytes(8).toString('hex');
+    if (!this.dir) return spanId;
+    const attrs = Object.entries(s.attributes).map(([key, v]) => ({ key, value: typeof v === 'number' ? { intValue: String(v) } : { stringValue: v } }));
+    const doc = {
+      resourceSpans: [{
+        resource: { attributes: [{ key: 'service.name', value: { stringValue: 'abr-testapp' } }, { key: 'service.version', value: { stringValue: '1.4.2' } }] },
+        scopeSpans: [{
+          scope: { name: 'abr-testapp' },
+          spans: [{
+            traceId: s.traceId, spanId, parentSpanId: s.parentSpanId ?? '', name: s.name, kind: 2,
+            startTimeUnixNano: String(Math.round(s.startMs * 1e6)), endTimeUnixNano: String(Math.round(s.endMs * 1e6)),
+            attributes: attrs,
+            status: s.error ? { code: 2, message: s.error } : { code: 1 },
+            events: s.error ? [{ name: 'exception', timeUnixNano: String(Math.round(s.endMs * 1e6)), attributes: [{ key: 'exception.message', value: { stringValue: s.error } }] }] : [],
+          }],
+        }],
+      }],
+    };
+    appendFileSync(join(this.dir, 'traces.jsonl'), JSON.stringify(doc) + '\n');
+    return spanId;
+  }
+  count(key: string): void {
+    this.counters.set(key, (this.counters.get(key) ?? 0) + 1);
+  }
+  metrics(state: State): string {
+    const lines = ['# HELP http_requests_total HTTP requests by path and status', '# TYPE http_requests_total counter'];
+    for (const [k, v] of this.counters) {
+      const [method, path, status] = k.split(' ');
+      lines.push(`http_requests_total{method="${method}",path="${path}",status="${status}"} ${v}`);
+    }
+    lines.push('# TYPE app_purchases_total counter', `app_purchases_total ${state.purchases}`);
+    lines.push('# TYPE app_messages_sent_total counter', `app_messages_sent_total ${state.messagesSent}`);
+    return lines.join('\n') + '\n';
+  }
+}
+
+function parseTraceparent(h: string | string[] | undefined): { traceId: string; parentSpanId?: string } {
+  const m = String(h ?? '').match(/^00-([0-9a-f]{32})-([0-9a-f]{16})-[0-9a-f]{2}$/);
+  return m ? { traceId: m[1]!, parentSpanId: m[2] } : { traceId: randomBytes(16).toString('hex') };
+}
+
+export async function startTestApp(port = 0, otherPort = 0, opts: TestAppOptions = {}): Promise<TestApp> {
   let state = freshState();
   let otherOrigin = '';
+  const obs = new Observability(opts.observabilityDir);
+  await obs.init();
 
   const main = createServer(async (req, res) => {
     const url = new URL(req.url ?? '/', 'http://x');
     const p = url.pathname;
+    const t0 = performance.timeOrigin + performance.now();
+    const tp = parseTraceparent(req.headers.traceparent);
+    const requestId = randomBytes(6).toString('hex');
+    let failure: string | undefined;
+    res.on('finish', () => {
+      const route = p.replace(/\/\d+$/, '/:id');
+      obs.count(`${req.method} ${route} ${res.statusCode}`);
+      const end = performance.timeOrigin + performance.now();
+      const spanId = obs.span({ traceId: tp.traceId, parentSpanId: tp.parentSpanId, name: `${req.method} ${route}`, startMs: t0, endMs: end, error: failure, attributes: { 'http.request.method': req.method ?? 'GET', 'url.path': p, 'http.response.status_code': res.statusCode } });
+      obs.log({ level: res.statusCode >= 500 ? 'error' : 'info', msg: failure ?? 'request', method: req.method, path: p, status: res.statusCode, duration_ms: Math.round(end - t0), trace_id: tp.traceId, span_id: spanId, request_id: requestId });
+    });
     const sess = cookie(req, 'abr_session');
     const user = sess ? state.sessions.get(sess) : undefined;
     try {
+      if (req.method === 'GET' && p === '/metrics') {
+        res.writeHead(200, { 'content-type': 'text/plain; version=0.0.4' });
+        return res.end(obs.metrics(state));
+      }
+      if (req.method === 'GET' && p === '/healthz') return json(res, 200, { status: 'ok', version: '1.4.2', commit: '9f3c2ab', checks: { db: obs.db ? 'ok' : 'disabled' } }, { 'x-version': '1.4.2' });
+      if (req.method === 'GET' && p === '/healthz/reports') {
+        failure = 'reports-db: connect ECONNREFUSED 10.20.0.7:5432';
+        return json(res, 503, { status: 'down', dependency: 'reports-db' });
+      }
       if (req.method === 'GET' && p === '/') return html(res, layout('Home — ABR Test App', `<div class="card"><h1>Welcome</h1><p>This application exists to test the Agentic Browser Runtime.</p><p><a href="/login">Sign in</a> · <a href="/register">Register</a> · <a href="/playground">Playground</a></p></div>`));
       if (req.method === 'GET' && p === '/login') return html(res, LOGIN_PAGE);
       if (req.method === 'GET' && p === '/register') return html(res, REGISTER_PAGE);
@@ -344,6 +436,7 @@ export async function startTestApp(port = 0, otherPort = 0): Promise<TestApp> {
       if (p === '/api/secure') return json(res, 200, { access_token: 'tok_live_abcdef1234567890', user: { email: TEST_USER.email, password: 'should-never-be-returned' } });
       if (p === '/api/purchase' && req.method === 'POST') {
         state.purchases++;
+        obs.db?.prepare('INSERT INTO orders (email, total_cents, created_at) VALUES (?, ?, ?)').run(user ?? 'anonymous', 4999, new Date().toISOString());
         return json(res, 200, { order: `ORD-${state.purchases}` });
       }
       if (p === '/api/message' && req.method === 'POST') {
@@ -364,7 +457,11 @@ export async function startTestApp(port = 0, otherPort = 0): Promise<TestApp> {
         state.items = state.items.filter((i) => i.id !== Number(del[1]));
         return json(res, 200, { items: state.items });
       }
-      if (p === '/api/reports') return json(res, 500, { error: 'Report service unavailable', code: 'E_REPORT_DB' });
+      if (p === '/api/reports') {
+        // The browser only sees a generic 500; the root cause is in the backend log and trace.
+        failure = 'reports-db: connect ECONNREFUSED 10.20.0.7:5432 (pool exhausted after 3 retries)';
+        return json(res, 500, { error: 'Report service unavailable', code: 'E_REPORT_DB' });
+      }
       if (p === '/api/settings' && req.method === 'GET') return json(res, 200, state.settings);
       if (p === '/api/settings' && req.method === 'POST') {
         state.settings = { ...state.settings, ...JSON.parse((await readBody(req)) || '{}') };
@@ -402,6 +499,7 @@ export async function startTestApp(port = 0, otherPort = 0): Promise<TestApp> {
       state = freshState();
     },
     close: () => new Promise<void>((r) => {
+      obs.db?.close();
       main.closeAllConnections();
       other.closeAllConnections();
       main.close(() => other.close(() => r()));

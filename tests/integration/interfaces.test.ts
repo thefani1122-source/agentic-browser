@@ -66,14 +66,18 @@ test('MCP: a separate process speaks the protocol over stdio and drives a real b
 
 test('REST + SSE via the TypeScript SDK; operator-only endpoints; CLI', async () => {
   const dataDir = mkdtempSync(join(tmpdir(), 'abr-rest-'));
-  const svc = new BrowserService({ ...DEFAULT_SERVER_CONFIG, data_dir: dataDir, max_level: 'external_side_effects' });
+  // Operator configuration: the local test app is a granted private origin.
+  const svc = new BrowserService({ ...DEFAULT_SERVER_CONFIG, data_dir: dataDir, max_level: 'external_side_effects', private_origins: [app.url] });
   const tokens: Tokens = { agent: 'agent-token-for-tests-0123456789', operator: 'operator-token-for-tests-0123456789' };
   const server: Server = createHttpServer(svc, tokens);
   const port = await listen(server, 0, '127.0.0.1');
   const base = `http://127.0.0.1:${port}`;
   try {
     assert.equal((await fetch(`${base}/v1/sessions`)).status, 401, 'no token, no access');
-    assert.equal((await fetch(`${base}/v1/sessions?token=${tokens.agent}`)).status, 401, 'query tokens only for stream/live endpoints');
+    // Stricter than before: long-lived tokens in URLs are refused everywhere (they end up in logs
+    // and history); stream/live endpoints use short-lived tickets (tests/security/transport.test.ts).
+    assert.equal((await fetch(`${base}/v1/sessions?token=${tokens.agent}`)).status, 400, 'tokens are not accepted in URLs');
+    assert.equal((await fetch(`${base}/v1/sessions/x/stream?token=${tokens.agent}`)).status, 400, 'not even on stream endpoints');
     const agent = new AbrClient(base, tokens.agent);
     const op = new AbrClient(base, tokens.operator);
     assert.ok((await agent.tools()).some((t) => t.name === 'browser_act'));
@@ -123,7 +127,7 @@ test('REST + SSE via the TypeScript SDK; operator-only endpoints; CLI', async ()
 
 test('self-inspection: an ABR session tests the ABR operator console, and cannot self-approve through it', async () => {
   const dataDir = mkdtempSync(join(tmpdir(), 'abr-dog-'));
-  const svc = new BrowserService({ ...DEFAULT_SERVER_CONFIG, data_dir: dataDir, max_level: 'external_side_effects' });
+  const svc = new BrowserService({ ...DEFAULT_SERVER_CONFIG, data_dir: dataDir, max_level: 'external_side_effects', private_origins: [app.url] });
   const tokens: Tokens = { agent: 'agent-token-dogfood-0123456789', operator: 'operator-token-dogfood-0123456789' };
   const server = createHttpServer(svc, tokens);
   const port = await listen(server, 0, '127.0.0.1');
@@ -136,7 +140,10 @@ test('self-inspection: an ABR session tests the ABR operator console, and cannot
     assert.equal(want.status, 'needs_approval');
 
     // Session A (the "inspector") opens ABR's own operator console in its own real browser.
-    const a = (await call('browser_session_create', { allowed_origins: [consoleOrigin], start_url: consoleOrigin + '/console', permission_level: 'external_side_effects', label: 'inspector', secrets: [tokens.operator] })).session_id;
+    // The console's port is only known now, so the operator grants it to the inspector's task at runtime.
+    const grant = await fetch(`${consoleOrigin}/v1/grants`, { method: 'POST', headers: { authorization: `Bearer ${tokens.operator}`, 'content-type': 'application/json' }, body: JSON.stringify({ task_id: 'dogfood-inspector', private_origins: [consoleOrigin] }) });
+    assert.equal(grant.status, 200, await grant.clone().text());
+    const a = (await call('browser_session_create', { task_id: 'dogfood-inspector', allowed_origins: [consoleOrigin], start_url: consoleOrigin + '/console', permission_level: 'external_side_effects', label: 'inspector', secrets: [tokens.operator] })).session_id;
     assert.equal((await call('browser_act', { session_id: a, action: 'fill', target: { label: 'Operator token' }, value: tokens.operator, sensitive: true })).status, 'success');
     const conn = await call('browser_act', { session_id: a, action: 'click', target: { role: 'button', name: 'Connect' }, expect: [{ type: 'element', target: { role: 'button', name: 'Select session worker' } }] });
     assert.equal(conn.status, 'success', JSON.stringify(conn.postcondition ?? conn.error));

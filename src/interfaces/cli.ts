@@ -5,13 +5,16 @@ import { join, resolve } from 'node:path';
 import { readFileSync } from 'node:fs';
 import { BrowserService } from '../service/service.js';
 import { DEFAULT_SERVER_CONFIG, type ServerConfig } from '../session/manager.js';
+import type { WriteGuardMode } from '../session/session.js';
 import { PERMISSION_LEVELS, type PermissionLevel } from '../contracts/types.js';
-import { createHttpServer, listen, loadOrCreateTokens } from './http.js';
+import { assertTransportSafe, createHttpServer, listen, loadOrCreateTokens, type HttpOptions } from './http.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { AgentBrowser } from '../agent/tools.js';
 import { createAgentMcpServer, runMcpStdio } from './mcp.js';
 import { AbrClient } from '../sdk/client.js';
+import { productionFailures, staticChecks, verifyChromiumSandbox } from '../isolation/probe.js';
 import { probeEngines } from '../provider/playwright.js';
+import { parseOriginEntry } from '../policy/network.js';
 
 const HELP = `abr — Agentic Browser Runtime
 
@@ -22,6 +25,7 @@ Server commands
   abr mcp --tools=all [--console-port N] [server options]          the 26 detailed tools (JSON), for regulated use
   abr testapp [--port 4300] [--other-port 4301]                    controlled test application
   abr doctor                                                       check which browser engines can launch
+  abr doctor --isolation [server flags]                            verify OS isolation (sandbox, uid, limits, keys)
 
 Client commands (talk to a running 'abr serve'; --url/ABR_URL, --token/ABR_TOKEN)
   abr tools                         list tools with JSON schemas
@@ -41,9 +45,24 @@ Server options
   --data-dir DIR            where sessions, artifacts and tokens live (default .abr-data)
   --headed                  show the browser window
   --max-level LEVEL         ceiling: observe|interact|test_mutation|external_side_effects (default test_mutation)
-  --allowed-origin ORIGIN   default allowed origin for sessions that do not set one (repeatable; default *)
+  --allowed-origin ORIGIN   default origin for sessions that do not set one (repeatable; default *). A private or
+                            loopback origin given here is an operator grant (same as --private-origin)
+  --max-origin ORIGIN       public network maximum for every session (repeatable; default *)
+  --private-origin ORIGIN   exact origin that may reach private/loopback addresses (repeatable; operator grant)
+  --no-operator-grants      refuse runtime task grants (POST /v1/grants)
+  --dns-server IP[:PORT]    resolve with these DNS servers instead of the system resolver (repeatable)
+  --chromium-sandbox        keep Chromium's OS sandbox on (needs a non-root user; required by --profile production)
+  --profile production      refuse to start unless every required isolation check passes (abr doctor --isolation)
+  --write-guard <mode>      writes (POST/PUT/PATCH/DELETE) to non-test origins: "actions" (default, but "off" for the 6 tools: held during
+                            agent actions until a human approves), "strict" (also outside actions), "off" (labels only)
   --test-origin ORIGIN      origin whose data is disposable test data (repeatable)
   --allow-command NAME=CMD  register a test command connector, e.g. unit="npm test" (repeatable)
+  --tls-cert FILE --tls-key FILE  serve HTTPS (required for a non-loopback --host unless --behind-tls-proxy)
+  --behind-tls-proxy        a trusted reverse proxy terminates TLS; requests without X-Forwarded-Proto: https are refused
+  --command-config FILE     JSON map of command name to {cmd, args, cwd, env, inherit_env, run_as, limits,
+                            timeout_ms}. Commands start from an empty environment; only inherit_env passes through.
+  --connectors-config FILE  JSON ConnectorsConfig: logs, database (read-only), tracing, metrics, deployment
+                            health (see docs/connectors.md). Credentials are named by env var, never inline.
   --allow-cdp-connect       allow sessions to attach to an existing CDP endpoint (off by default)
   --allow-sensitive-data    allow sessions to request unredacted values (off by default)
   --max-sessions N          concurrent session limit (default 8)
@@ -65,8 +84,21 @@ const { values: opt, positionals } = parseArgs({
     headed: { type: 'boolean' },
     'max-level': { type: 'string' },
     'allowed-origin': { type: 'string', multiple: true },
+    'max-origin': { type: 'string', multiple: true },
+    'private-origin': { type: 'string', multiple: true },
+    'no-operator-grants': { type: 'boolean' },
+    'dns-server': { type: 'string', multiple: true },
+    'chromium-sandbox': { type: 'boolean' },
+    'write-guard': { type: 'string' },
     'test-origin': { type: 'string', multiple: true },
     'allow-command': { type: 'string', multiple: true },
+    'command-config': { type: 'string' },
+    'connectors-config': { type: 'string' },
+    'tls-cert': { type: 'string' },
+    'tls-key': { type: 'string' },
+    'behind-tls-proxy': { type: 'boolean' },
+    profile: { type: 'string' },
+    isolation: { type: 'boolean' },
     'allow-cdp-connect': { type: 'boolean' },
     'allow-sensitive-data': { type: 'boolean' },
     'max-sessions': { type: 'string' },
@@ -88,14 +120,37 @@ function serverConfig(): ServerConfig {
     const parts = c.slice(i + 1).trim().split(/\s+/);
     commands[c.slice(0, i)] = { cmd: parts[0], args: parts.slice(1), cwd: process.cwd() };
   }
+  if (opt['command-config']) {
+    // {"unit": {"cmd": "npm", "args": ["test"], "cwd": "/srv/app", "inherit_env": ["NODE_ENV"],
+    //           "env": {"API_URL": "http://localhost:3000"}, "run_as": "abr-runner", "limits": {"cpu_s": 300}}}
+    const file = JSON.parse(readFileSync(resolve(String(opt['command-config'])), 'utf8')) as ServerConfig['commands'];
+    for (const [name, spec] of Object.entries(file)) commands[name] = { ...spec, args: spec.args ?? [] };
+  }
+  // Origins named on the command line come from the operator. Private ones become private grants.
+  const defaults = opt['allowed-origin'] ?? DEFAULT_SERVER_CONFIG.default_allowed_origins;
+  const isPrivate = (o: string) => {
+    try {
+      return parseOriginEntry(o, '--allowed-origin').privateSyntax;
+    } catch (e) {
+      fail((e as Error).message);
+    }
+  };
+  const privateOrigins = [...new Set([...(opt['private-origin'] ?? []), ...defaults.filter(isPrivate)])];
   return {
     ...DEFAULT_SERVER_CONFIG,
     data_dir: resolve(opt['data-dir'] ?? process.env.ABR_DATA_DIR ?? DEFAULT_SERVER_CONFIG.data_dir),
     headless: !opt.headed,
     max_level: lvl,
-    default_allowed_origins: opt['allowed-origin'] ?? DEFAULT_SERVER_CONFIG.default_allowed_origins,
+    allowed_origins: opt['max-origin'] ?? DEFAULT_SERVER_CONFIG.allowed_origins,
+    private_origins: privateOrigins,
+    allow_operator_grants: !opt['no-operator-grants'],
+    dns_servers: opt['dns-server'],
+    chromium_sandbox: !!opt['chromium-sandbox'],
+    write_guard: parseWriteGuard(opt['write-guard'] as string | undefined),
+    default_allowed_origins: defaults,
     test_origins: opt['test-origin'] ?? [],
     commands,
+    connectors: opt['connectors-config'] ? (JSON.parse(readFileSync(resolve(String(opt['connectors-config'])), 'utf8')) as ServerConfig['connectors']) : undefined,
     allow_cdp_connect: !!opt['allow-cdp-connect'],
     allow_sensitive_data: !!opt['allow-sensitive-data'],
     max_sessions: opt['max-sessions'] ? Number(opt['max-sessions']) : DEFAULT_SERVER_CONFIG.max_sessions,
@@ -143,12 +198,34 @@ async function main(): Promise<void> {
       const cfg = serverConfig();
       const service = new BrowserService(cfg);
       const tokens = loadOrCreateTokens(cfg.data_dir);
-      const server = createHttpServer(service, tokens);
       const host = opt.host ?? '127.0.0.1';
+      const httpOpts: HttpOptions = {
+        tls: opt['tls-cert'] || opt['tls-key'] ? { cert: readFileSync(resolve(String(opt['tls-cert'] ?? fail('--tls-cert is required with --tls-key')))), key: readFileSync(resolve(String(opt['tls-key'] ?? fail('--tls-key is required with --tls-cert')))) } : undefined,
+        behindTlsProxy: !!opt['behind-tls-proxy'],
+      };
+      try {
+        assertTransportSafe(host, httpOpts);
+      } catch (e) {
+        fail((e as Error).message);
+      }
+      if ((opt.profile ?? 'development') === 'production') {
+        // Refuse to start unless every isolation requirement is verified, not assumed.
+        const checks = [...staticChecks(cfg, { host, tls: !!httpOpts.tls, behind_tls_proxy: !!httpOpts.behindTlsProxy }), await verifyChromiumSandbox()];
+        const failed = productionFailures(checks);
+        if (failed.length) {
+          await service.shutdown();
+          fail(`--profile production: ${failed.length} required isolation check(s) did not pass:\n` + failed.map((c) => `  ${c.status} ${c.id}: ${c.evidence}${c.remedy ? `\n      fix: ${c.remedy}` : ''}`).join('\n'));
+        }
+        process.stderr.write(`production profile: ${checks.filter((c) => c.status === 'PASS').length}/${checks.length} isolation checks passed (all required ones)\n`);
+      } else if (opt.profile !== undefined && opt.profile !== 'development') {
+        fail('--profile must be "development" or "production"');
+      }
+      const server = createHttpServer(service, tokens, httpOpts);
       const port = await listen(server, Number(opt.port ?? 8787), host);
-      if (host !== '127.0.0.1' && host !== 'localhost') process.stderr.write('WARNING: listening on a non-loopback address; put TLS in front of it.\n');
+      const scheme = httpOpts.tls ? 'https' : 'http';
+      // Never print tokens: only where they live.
       process.stderr.write(
-        `ABR listening on http://${host}:${port}\n  operator console: http://${host}:${port}/console\n  tokens: ${cfg.data_dir}/tokens.json (or ABR_AGENT_TOKEN / ABR_OPERATOR_TOKEN)\n  max level: ${cfg.max_level}; default origins: ${cfg.default_allowed_origins.join(', ')}\n`,
+        `ABR listening on ${scheme}://${host}:${port}${httpOpts.behindTlsProxy ? ' (behind a TLS proxy: only X-Forwarded-Proto: https requests are served)' : ''}\n  operator console: ${scheme}://${host}:${port}/console\n  tokens: ${cfg.data_dir}/tokens.json (or ABR_AGENT_TOKEN / ABR_OPERATOR_TOKEN)\n  max level: ${cfg.max_level}; default origins: ${cfg.default_allowed_origins.join(', ')}\n`,
       );
       onShutdown(service, () => server.close());
       return;
@@ -160,6 +237,8 @@ async function main(): Promise<void> {
         // The agent tools: free on this machine, a person's yes on real websites. An explicit --max-level still rules.
         process.env.ABR_LOG_LEVEL ??= 'warn';
         cfg.allow_loopback = true;
+        // Holding every POST of a real website (searches, analytics) would ask the person at each click.
+        if (opt['write-guard'] === undefined) cfg.write_guard = 'off';
         cfg.max_level = (opt['max-level'] as PermissionLevel | undefined) ?? 'external_side_effects';
         cfg.data_dir = resolve(opt['data-dir'] ?? process.env.ABR_DATA_DIR ?? join(tmpdir(), `abr-${userInfo().username}`));
       }
@@ -201,6 +280,14 @@ async function main(): Promise<void> {
       return;
     }
     case 'doctor': {
+      if (opt.isolation) {
+        const cfg = serverConfig();
+        const checks = [...staticChecks(cfg), await verifyChromiumSandbox()];
+        const failed = productionFailures(checks);
+        out({ isolation: checks, production_ready: failed.length === 0, failing_required: failed.map((c) => c.id) });
+        if (failed.length) process.exitCode = 1;
+        return;
+      }
       const engines = await probeEngines();
       out({ node: process.version, platform: process.platform, engines });
       if (!Object.values(engines).some((e) => e.available)) process.exitCode = 1;
@@ -240,3 +327,9 @@ main().catch((e: Error) => {
   process.stderr.write(`abr: ${e.message}\n`);
   process.exit(1);
 });
+
+function parseWriteGuard(v: string | undefined): WriteGuardMode {
+  if (v === undefined) return 'actions';
+  if (v === 'actions' || v === 'strict' || v === 'off') return v;
+  throw new Error(`--write-guard must be actions, strict or off (got "${v}")`);
+}

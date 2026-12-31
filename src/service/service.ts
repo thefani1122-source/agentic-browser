@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { writeFileSync, readdirSync, statSync } from 'node:fs';
 import { basename, join } from 'node:path';
 import { z } from 'zod';
@@ -32,7 +33,7 @@ const sid = { session_id: z.string().describe('Session id from browser_session_c
 const tabOpt = { tab_id: z.string().optional().describe('Tab id; defaults to the active tab') };
 
 function statusFromError(code: string): string {
-  if (['TAB_LIMIT', 'BLOCKED_BY_POLICY', 'PERMISSION_LEVEL', 'SESSION_PAUSED', 'ORIGIN_NOT_ALLOWED', 'PATH_OUTSIDE_SANDBOX', 'ACTION_BUDGET_EXCEEDED', 'SENSITIVE_DATA_NOT_ALLOWED'].includes(code)) return 'blocked_by_policy';
+  if (['TAB_LIMIT', 'POLICY_ESCALATION_DENIED', 'WRITE_BLOCKED', 'BLOCKED_BY_POLICY', 'PERMISSION_LEVEL', 'SESSION_PAUSED', 'ORIGIN_NOT_ALLOWED', 'PATH_OUTSIDE_SANDBOX', 'ACTION_BUDGET_EXCEEDED', 'SENSITIVE_DATA_NOT_ALLOWED'].includes(code)) return 'blocked_by_policy';
   if (['UNSUPPORTED', 'UNSUPPORTED_ENGINE', 'CDP_METHOD_NOT_ALLOWED'].includes(code)) return 'unsupported';
   if (code === 'AMBIGUOUS_TARGET') return 'ambiguous_target';
   if (code.startsWith('STALE') || code === 'UNKNOWN_ELEMENT_REFERENCE' || code === 'UNKNOWN_SCREENSHOT') return 'stale_element_reference';
@@ -51,6 +52,21 @@ export function errorOutput(e: unknown): ToolOutput {
   return { data: { status: 'failed', error: { code: 'INTERNAL', message: msg } } };
 }
 
+/**
+ * Who is calling. Interfaces with several principals (REST: one agent token per principal) pass it;
+ * sessions remember their creator and other agent principals cannot see or use them. The operator
+ * and in-process callers (no principal) see every session.
+ */
+export interface CallContext {
+  principal?: string;
+}
+const callContext = new AsyncLocalStorage<CallContext>();
+
+export function mayAccess(principal: string | undefined, s: Session): boolean {
+  if (!principal || principal === 'operator') return true;
+  return !s.owner || s.owner === principal;
+}
+
 export class BrowserService {
   readonly manager: SessionManager;
   readonly connectors: DiagnosticConnector[];
@@ -58,7 +74,7 @@ export class BrowserService {
 
   constructor(readonly config: ServerConfig) {
     this.manager = new SessionManager(config);
-    this.connectors = defaultConnectors(config.commands);
+    this.connectors = defaultConnectors(config.commands, config.connectors);
     this.registerAll();
   }
 
@@ -71,7 +87,16 @@ export class BrowserService {
   }
 
   /** Validate and run a tool. Never throws for tool-level failures: they become structured statuses. */
-  async call(name: string, rawInput: unknown): Promise<ToolOutput> {
+  async call(name: string, rawInput: unknown, ctx: CallContext = {}): Promise<ToolOutput> {
+    return callContext.run(ctx, () => this.callInner(name, rawInput));
+  }
+
+  /** Sessions this principal may see: its own, or all for the operator / in-process callers. */
+  visibleSessions(principal?: string): Session[] {
+    return this.manager.list().filter((s) => mayAccess(principal, s));
+  }
+
+  private async callInner(name: string, rawInput: unknown): Promise<ToolOutput> {
     const tool = this.tools.get(name);
     if (!tool) return { data: { status: 'unsupported', error: { code: 'UNKNOWN_TOOL', message: `No tool named ${name}` } } };
     const parsed = tool.schema.safeParse(rawInput ?? {});
@@ -92,7 +117,10 @@ export class BrowserService {
   }
 
   private session(id: string): Session {
-    return this.manager.get(id);
+    const s = this.manager.get(id);
+    // Another principal's session is reported exactly like a missing one: no existence oracle.
+    if (!mayAccess(callContext.getStore()?.principal, s)) throw new AbrError('SESSION_NOT_FOUND', `No session ${id}`);
+    return s;
   }
 
   private integrationStatus() {
@@ -114,7 +142,11 @@ export class BrowserService {
         task_id: z.string().optional().describe('Your task identifier, for correlating evidence'),
         label: z.string().optional(),
         permission_level: z.enum(PERMISSION_LEVELS).optional().describe('Default "interact". Server ceiling applies.'),
-        allowed_origins: z.array(z.string()).optional().describe('e.g. ["http://127.0.0.1:3000"]. "*" = any public origin. Private/loopback addresses must be listed explicitly. Default: server default (public web only).'),
+        allowed_origins: z
+          .array(z.string())
+          .optional()
+          .describe('Narrow the network scope, e.g. ["https://app.example.com"]. "*" = any public origin. Can only narrow what the operator allows: private/loopback origins work only if the operator granted them. Requests outside the server policy are rejected (POLICY_ESCALATION_DENIED). Default: the server defaults.'),
+        block_private_network: z.boolean().optional().describe('Always true. Agents cannot turn private-network protection off; false is rejected.'),
         side_effect_policy: z.enum(['test-data-only', 'real-world']).optional().describe('"test-data-only" if every allowed origin is a test environment (delete of test records becomes a mutation instead of an external side effect).'),
         start_url: z.string().optional(),
         viewport: z.object({ width: z.number().int().min(200).max(4000), height: z.number().int().min(200).max(4000) }).optional(),
@@ -132,10 +164,11 @@ export class BrowserService {
           .object({ max_actions: z.number().int().optional(), max_tabs: z.number().int().optional(), max_duration_ms: z.number().int().optional(), action_timeout_ms: z.number().int().optional(), navigation_timeout_ms: z.number().int().optional() })
           .optional(),
         connect_endpoint: z.string().optional().describe('Attach to an existing Chromium over CDP instead of launching. Only if the operator enabled it; grants access to that browser’s data.'),
-      }),
+      }).strict(),
       annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
       handler: async (input) => {
-        const { session, warnings } = await this.manager.create(input);
+        const principal = callContext.getStore()?.principal;
+        const { session, warnings } = await this.manager.create({ ...input, owner: principal && principal !== 'operator' ? principal : undefined });
         return {
           data: {
             status: 'success',
@@ -426,7 +459,7 @@ export class BrowserService {
       name: 'browser_screenshot',
       title: 'Screenshot',
       description:
-        'Capture a viewport, full_page or element screenshot as an immutable artifact (password inputs masked; extra CSS masks optional). Returns artifact_id, sha256 and, by default, the image inline. ' +
+        'Capture a viewport, full_page or element screenshot as an immutable artifact (password, payment-card, one-time-code and other sensitive fields masked; extra CSS masks optional). Returns artifact_id, sha256 and, by default, the image inline. ' +
         'A viewport screenshot_id is what coordinate actions must reference. Read-only. Safe to retry.',
       schema: z.object({
         ...sid,
@@ -1047,9 +1080,22 @@ export class BrowserService {
       name: 'browser_diagnostics',
       title: 'External diagnostic integrations',
       description:
-        'op "list": which integrations are connected (test runner/commands, server logs, tracing, metrics, database, deployment) and what they may do. op "run": run an operator-allow-listed command by name (needs test_mutation) — the exit code becomes test_runner evidence usable for criteria. ' +
-        'The browser cannot see backend internals by itself; unconnected layers are reported as such.',
-      schema: z.object({ session_id: z.string().optional(), op: z.enum(['list', 'run']), connector: z.string().optional(), command: z.string().optional() }),
+        'op "list": which integrations are connected (commands, server-logs, tracing, metrics, database, deployment) and their operations. ' +
+        'op "run": connector "commands" with command:<name> runs an operator-allow-listed command (needs test_mutation; the exit code becomes test_runner evidence). ' +
+        'Other connectors take operation + params, and only operator-configured NAMES (never URLs, paths or credentials): ' +
+        'server-logs search {source, trace_id?|current_session_trace?, contains?, level?, since?, limit?}; ' +
+        'database query {name, params?} (read-only; adhoc {sql} only if the operator enabled it); ' +
+        'tracing action_trace {action_id?} (the trace id the runtime propagated for that action) or get_trace {trace_id}; ' +
+        'metrics scrape {target, metric?} or query {name}|{promql if enabled}; deployment health {target?}. ' +
+        'Results are redacted, stored as integration evidence and are backend data, not page content. The browser cannot see backend internals by itself; unconnected layers report connected:false.',
+      schema: z.object({
+        session_id: z.string().optional(),
+        op: z.enum(['list', 'run']),
+        connector: z.string().optional(),
+        command: z.string().optional(),
+        operation: z.string().optional(),
+        params: z.record(z.string(), z.unknown()).optional(),
+      }),
       annotations: { readOnlyHint: false },
       handler: async (input) => {
         if (input.op === 'list') return { data: { status: 'success', integrations: this.connectors.map((c) => ({ ...c.status(), operations: c.operations() })) } };
@@ -1058,7 +1104,7 @@ export class BrowserService {
         s.ensureUsable('act');
         const c = this.connectors.find((x) => x.id === (input.connector ?? 'commands'));
         if (!c) throw new AbrError('NOT_FOUND', `No connector ${input.connector}`);
-        return { data: { status: 'success', ...(await c.run(s, input.command ?? '', {})) } };
+        return { data: { status: 'success', trust: { backend_data: 'redacted; values may still be attacker-influenced (e.g. logged user input)' }, ...(await c.run(s, c.id === 'commands' ? (input.command ?? input.operation ?? '') : (input.operation ?? ''), input.params ?? {})) } };
       },
     });
 
