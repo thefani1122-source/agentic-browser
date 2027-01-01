@@ -22,6 +22,8 @@ export interface AppConfig {
    * credentials of its own (a model key, say) passes a copy without them, so the app never sees them.
    */
   env?: NodeJS.ProcessEnv;
+  /** How long one step (a click, a screenshot) may take before it times out. Default 15 s. */
+  actionTimeoutMs?: number;
 }
 
 const ANSI = /\u001b\[[0-9;?]*[A-Za-z]/g;

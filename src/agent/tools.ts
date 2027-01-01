@@ -15,7 +15,16 @@ import { sleep } from '../util/ids.js';
 import { clip, json, where } from './findings.js';
 import { hasClickHandler } from '../cdp/adapter.js';
 import { findLines, outline, show, type Outline } from './outline.js';
+
 import { requestLine, story } from './story.js';
+
+const TIMED_OUT = /Timeout \d+ms exceeded|timed out/i;
+const BUSY_PROBE_MS = 2_000;
+export const BUSY_PAGE =
+  'The page did not answer a trivial script for 2 s: its main thread is busy, so clicks and screenshots time out. ' +
+  'A 3D/WebGL scene is drawn here without a GPU and is often the cause. Make the page lighter and try again: render ' +
+  'on demand (frameloop "demand") or pause the loop when nothing moves, a device pixel ratio of 1, fewer lights, ' +
+  'shadows and polygons, one canvas. browser_inspect performance shows the long tasks.';
 
 export interface AgentReply {
   text: string;
@@ -191,17 +200,34 @@ export class AgentBrowser {
       if (!schema) return { text: `No tool named ${name}`, isError: true };
       const p = schema.safeParse(input ?? {});
       if (!p.success) return { text: z.prettifyError(p.error), isError: true };
+      let reply: AgentReply;
       try {
         // The parsed input belongs to the schema of the same name.
-        return await (this[name as AgentToolName] as (i: unknown) => Promise<AgentReply>).call(this, p.data);
+        reply = await (this[name as AgentToolName] as (i: unknown) => Promise<AgentReply>).call(this, p.data);
       } catch (e) {
         const hint = e instanceof AbrError ? e.extra.hint : undefined;
-        return { text: `${(e as Error).message.split('\n')[0]}${hint ? `\n${hint.replace(/browser_session_recover|browser_session_create/g, 'open')}` : ''}`, isError: true };
+        reply = { text: `${(e as Error).message.split('\n')[0]}${hint ? `\n${hint.replace(/browser_session_recover|browser_session_create/g, 'open')}` : ''}`, isError: true };
       }
+      if (TIMED_OUT.test(reply.text) && (await this.busy())) reply = { ...reply, text: `${reply.text}\n${BUSY_PAGE}` };
+      return reply;
     };
     const next = name === 'close' ? this.close().then(() => ({ text: 'Closed.' })) : this.lock.then(run);
     this.lock = next.catch(() => undefined);
     return next;
+  }
+
+  /**
+   * Whether the page's main thread is too busy to answer a trivial script. A heavy 3D scene drawn
+   * without a GPU (software WebGL, as in a cloud sandbox) keeps it busy, and then every click and
+   * screenshot times out for a reason the page cannot show.
+   */
+  private async busy(): Promise<boolean> {
+    if (!this.session || this.session.state !== 'active') return false;
+    const page = this.session.activeTab().page;
+    return await Promise.race([
+      page.evaluate(() => 1).then(() => false, () => false),
+      sleep(BUSY_PROBE_MS).then(() => true),
+    ]);
   }
 
   private need(): Session {
@@ -216,7 +242,10 @@ export class AgentBrowser {
     const size = /^(\d{3,4})\s*x\s*(\d{3,4})$/.exec(device ?? '');
     const { session } = await this.manager.create({
       permission_level: 'external_side_effects',
-      limits: { max_duration_ms: 8 * 3600_000, max_actions: 5000 },
+      // A step gets 15 s, not the runtime's 5 s: an app in development (a first compile, a WebGL
+      // scene drawn without a GPU) is often slower than a finished site, and a step that times out
+      // leaves its outcome unknown.
+      limits: { max_duration_ms: 8 * 3600_000, max_actions: 5000, action_timeout_ms: this.config.actionTimeoutMs ?? 15_000, navigation_timeout_ms: 30_000 },
       device: size ? undefined : device,
       viewport: size ? { width: Number(size[1]), height: Number(size[2]) } : undefined,
     });
