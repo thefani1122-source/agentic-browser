@@ -117,7 +117,6 @@ export class AgentBrowser {
    * screenshot, a control with no name — are counted, not guessed.
    */
   private path?: { start: string; steps: JourneyStep[]; skipped: number };
-  private replaying = false;
   ask: AskHuman = async () => undefined;
 
   constructor(
@@ -168,8 +167,7 @@ export class AgentBrowser {
       return { ok: true, steps: 0, text: `Not repeated: the journey started on ${where}, which is not served from this machine, and repeating it could send something twice.` };
     }
     const end = Date.now() + deadlineMs;
-    this.replaying = true;
-    try {
+    {
       this.source.forget();
       const since = this.app.watching ? Date.now() : Infinity;
       const opened = await this.go(s, { url: path.start, op: 'goto' }, `opened ${where}`, since);
@@ -183,8 +181,6 @@ export class AgentBrowser {
         done.push(clip(`${step.do}${step.on ? ` ${step.on}` : ''}`, 40));
       }
       return { ok: true, steps: n, text: `✓ All ${n} step${n > 1 ? 's' : ''} from ${where} ran again with no problem: ${clip(done.join(' → '), 400)}${skipped}` };
-    } finally {
-      this.replaying = false;
     }
   }
 
@@ -313,7 +309,7 @@ export class AgentBrowser {
     let bad = false;
     for (const [n, step] of i.steps.entries()) {
       const r = await this.step(s, step, i.dialog);
-      if (this.path && !this.replaying && r.record !== undefined) {
+      if (this.path && r.record !== undefined) {
         if (r.record === null || this.path.steps.length >= 40) this.path.skipped++;
         else this.path.steps.push(r.record);
       }

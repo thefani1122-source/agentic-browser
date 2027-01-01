@@ -22,6 +22,7 @@ let count = 0;
 const page = \`<!doctype html><title>Counter</title>
 <h1>Counter</h1><p>Count: <output id="n">0</output></p>
 <button id="add">Add one</button>
+<button id="off" disabled>Locked</button>
 <canvas width="50" height="50"></canvas>
 <script>
 document.getElementById('add').onclick = async () => {
@@ -72,6 +73,15 @@ describe('replay', () => {
     assert.deepEqual(j.steps[0], { do: 'click', on: 'button "Add one"' });
     assert.deepEqual(j.steps[1], { do: 'press', value: 'ArrowRight' });
     assert.equal(j.skipped, 0);
+  });
+
+  it('a click refused by the page (a disabled button) is not recorded', async () => {
+    // The other not-done path — an action that ran, failed and still has events —
+    // could not be produced here; its guard (`failed ? undefined : …`) stays untested.
+    const before = b.journey()!.steps.length;
+    const r = await b.call('act', { steps: [{ do: 'click', on: 'Locked' }] });
+    assert.match(r.text, /NOT DONE\. .*disabled/);
+    assert.equal(b.journey()!.steps.length, before);
   });
 
   it('a step that did not run is not recorded', async () => {
