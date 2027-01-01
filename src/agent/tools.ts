@@ -19,9 +19,10 @@ import { findLines, outline, show, type Outline } from './outline.js';
 import { requestLine, story } from './story.js';
 
 const TIMED_OUT = /Timeout \d+ms exceeded|timed out/i;
-const BUSY_PROBE_MS = 2_000;
+const BUSY_PROBE_MS = 3_000;
+const SLOW_FRAME_MS = 500;
 export const BUSY_PAGE =
-  'The page did not answer a trivial script for 2 s: its main thread is busy, so clicks and screenshots time out. ' +
+  'The page takes over half a second to draw each frame, so clicks and screenshots time out. ' +
   'A 3D/WebGL scene is drawn here without a GPU and is often the cause. Make the page lighter and try again: render ' +
   'on demand (frameloop "demand") or pause the loop when nothing moves, a device pixel ratio of 1, fewer lights, ' +
   'shadows and polygons, one canvas. browser_inspect performance shows the long tasks.';
@@ -217,17 +218,21 @@ export class AgentBrowser {
   }
 
   /**
-   * Whether the page's main thread is too busy to answer a trivial script. A heavy 3D scene drawn
-   * without a GPU (software WebGL, as in a cloud sandbox) keeps it busy, and then every click and
-   * screenshot times out for a reason the page cannot show.
+   * Whether the page is too slow to draw: two frames apart by more than SLOW_FRAME_MS, or none within
+   * BUSY_PROBE_MS. A heavy 3D scene drawn without a GPU (software WebGL, as in a cloud sandbox) does
+   * that, and then screenshots and clicks time out for a reason the page cannot show. Measured on such
+   * a page: a trivial script still answers between frames, so "does it answer" is not the signal.
    */
   private async busy(): Promise<boolean> {
     if (!this.session || this.session.state !== 'active') return false;
     const page = this.session.activeTab().page;
-    return await Promise.race([
-      page.evaluate(() => 1).then(() => false, () => false),
-      sleep(BUSY_PROBE_MS).then(() => true),
+    const gap = await Promise.race([
+      page
+        .evaluate(() => new Promise<number>((done) => requestAnimationFrame((a) => requestAnimationFrame((b) => done(b - a)))))
+        .catch(() => 0),
+      sleep(BUSY_PROBE_MS).then(() => Infinity),
     ]);
+    return gap > SLOW_FRAME_MS;
   }
 
   private need(): Session {

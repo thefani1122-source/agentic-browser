@@ -19,12 +19,15 @@ writeFileSync(join(dir, 'server.mjs'), `
 import { createServer } from 'node:http';
 const page = \`<!doctype html><title>Busy</title><h1>Scene</h1>
 <button id="go">Start scene</button><button id="calm">Say hi</button><p id="out"></p>
-<button id="never" style="display:none">Hidden</button>
+
 <script>
 document.getElementById('calm').onclick = () => { document.getElementById('out').textContent = 'hi'; };
 document.getElementById('go').onclick = () => {
-  const frame = () => { const end = Date.now() + 4000; while (Date.now() < end) {} setTimeout(frame, 0); };
-  setTimeout(frame, 0);
+  // A render loop whose every frame costs 3 s, like a heavy scene on software WebGL.
+  const c = document.createElement('canvas'); c.width = 300; c.height = 150; document.body.append(c);
+  const g = c.getContext('2d');
+  const frame = () => { g.fillStyle = '#' + Math.floor(Math.random() * 0xffffff).toString(16).padStart(6, '0'); g.fillRect(0, 0, 300, 150); const end = Date.now() + 3000; while (Date.now() < end) {} requestAnimationFrame(frame); };
+  requestAnimationFrame(frame);
 };
 </script>\`;
 const server = createServer((req, res) => { res.writeHead(200, { 'content-type': 'text/html' }); res.end(page); });
@@ -40,15 +43,18 @@ describe('busy page', () => {
     rmSync(dir, { recursive: true, force: true });
   });
 
-  it('a timeout on a calm page is not blamed on a busy thread', async () => {
+  it('a page that answers is not called busy', async () => {
     assert.match((await b.call('open', {})).text, /button "Start scene"/);
-    const r = await b.call('act', { steps: [{ do: 'click', on: 'css=#never' }] });
-    assert.ok(!r.text.includes(BUSY_PAGE), r.text);
+    const calm = await b.call('act', { steps: [{ do: 'click', on: 'Say hi' }] });
+    assert.ok(!calm.text.includes(BUSY_PAGE), calm.text);
+    // The probe itself, so a probe that always says "busy" cannot pass: it is only consulted after a timeout.
+    assert.equal(await (b as unknown as { busy(): Promise<boolean> }).busy(), false);
   });
 
   it('on a page whose thread is busy, a timed-out step says why and what to do', async () => {
     await b.call('act', { steps: [{ do: 'click', on: 'Start scene' }] });
-    const r = await b.call('act', { steps: [{ do: 'click', on: 'Say hi' }] });
+    // A screenshot needs a frame, and a busy thread draws none (what the sandbox build hit).
+    const r = await b.call('look', { screenshot: true });
     assert.match(r.text, /Timeout \d+ms exceeded|timed out/i, r.text);
     assert.ok(r.text.includes(BUSY_PAGE), r.text);
   });
