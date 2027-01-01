@@ -26,6 +26,24 @@ export interface AgentReply {
 /** Asks the person at the client. undefined: the client cannot ask. */
 export type AskHuman = (question: string) => Promise<boolean | undefined>;
 
+/** One step of a journey, in words that still find the control after a reload. */
+export interface JourneyStep {
+  do: (typeof ACTIONS)[number];
+  on?: string;
+  value?: string;
+}
+
+/** What repeating the journey found. */
+export interface ReplayResult {
+  /** true: every step ran and none caused a problem. */
+  ok: boolean;
+  /** Short enough to hand a model after every edit. */
+  text: string;
+  steps: number;
+  /** 1-based step that failed, when one did. */
+  failedAt?: number;
+}
+
 const ACTIONS = ['click', 'fill', 'press', 'select', 'check', 'uncheck', 'hover', 'type', 'scroll', 'dblclick', 'drag', 'upload', 'back', 'forward', 'reload'] as const;
 const DEVICES = 'e.g. "iPhone 13", "Pixel 7", or "390x844"';
 
@@ -92,6 +110,14 @@ export class AgentBrowser {
   readonly app: AppRunner;
   private openedSeq = 0;
   private lock: Promise<unknown> = Promise.resolve();
+  /**
+   * The steps taken since the last open, recorded by role and name rather than
+   * ref (a ref is gone after a reload), so the same journey can be repeated
+   * after the code changes. Steps that cannot be repeated — a point in a
+   * screenshot, a control with no name — are counted, not guessed.
+   */
+  private path?: { start: string; steps: JourneyStep[]; skipped: number };
+  private replaying = false;
   ask: AskHuman = async () => undefined;
 
   constructor(
@@ -108,7 +134,58 @@ export class AgentBrowser {
   async close(): Promise<void> {
     await this.session?.close('closed').catch(() => undefined);
     this.session = undefined;
+    this.path = undefined;
     await this.app.stop();
+  }
+
+  /** The journey that replay would repeat: where it starts, its steps, and how many could not be recorded. */
+  journey(): { start: string; steps: JourneyStep[]; skipped: number } | undefined {
+    return this.path ? { start: this.path.start, steps: this.path.steps.map((x) => ({ ...x })), skipped: this.path.skipped } : undefined;
+  }
+
+  /**
+   * Repeat the journey since the last open: open its start again (so the new
+   * code is loaded) and run each step. Meant to run after every edit, without
+   * the model asking, so a change that breaks an earlier feature is seen at
+   * once. Only on a page served from this machine: repeating clicks on a real
+   * website could order, send or delete something twice. undefined: there is
+   * nothing to repeat.
+   */
+  replay(opts: { deadlineMs?: number } = {}): Promise<ReplayResult | undefined> {
+    const next = this.lock.then(() => this.repeat(opts.deadlineMs ?? 30_000));
+    this.lock = next.catch(() => undefined);
+    return next;
+  }
+
+  private async repeat(deadlineMs: number): Promise<ReplayResult | undefined> {
+    const path = this.path;
+    const s = this.session?.state === 'active' ? this.session : undefined;
+    if (!path || !path.steps.length || !s) return undefined;
+    const where = s.redactor.url(path.start);
+    const n = path.steps.length;
+    const skipped = path.skipped ? ` (${path.skipped} step${path.skipped > 1 ? 's' : ''} could not be recorded and ${path.skipped > 1 ? 'were' : 'was'} left out)` : '';
+    if (!isLoopbackUrl(path.start)) {
+      return { ok: true, steps: 0, text: `Not repeated: the journey started on ${where}, which is not served from this machine, and repeating it could send something twice.` };
+    }
+    const end = Date.now() + deadlineMs;
+    this.replaying = true;
+    try {
+      this.source.forget();
+      const since = this.app.watching ? Date.now() : Infinity;
+      const opened = await this.go(s, { url: path.start, op: 'goto' }, `opened ${where}`, since);
+      if (opened.isError) return { ok: false, steps: n, failedAt: 0, text: `✗ The page did not open again: ${clip(opened.text, 1200)}` };
+      if (/^PROBLEM/m.test(opened.text)) return { ok: false, steps: n, failedAt: 0, text: `✗ Opening ${where} again already shows a problem:\n${clip(opened.text, 1500)}` };
+      const done: string[] = [];
+      for (const [k, step] of path.steps.entries()) {
+        if (Date.now() > end) return { ok: false, steps: n, text: `Stopped after ${k} of ${n} steps: the time for repeating ran out. Nothing failed before that.` };
+        const r = await this.step(s, step);
+        if (r.stop) return { ok: false, steps: n, failedAt: k + 1, text: `✗ Step ${k + 1} of ${n} failed${k ? ` (after ${done.join(' → ')})` : ''}:\n${clip(r.text, 1500)}` };
+        done.push(clip(`${step.do}${step.on ? ` ${step.on}` : ''}`, 40));
+      }
+      return { ok: true, steps: n, text: `✓ All ${n} step${n > 1 ? 's' : ''} from ${where} ran again with no problem: ${clip(done.join(' → '), 400)}${skipped}` };
+    } finally {
+      this.replaying = false;
+    }
   }
 
   /** One call at a time: two actions at once could not be told apart in the evidence. */
@@ -166,7 +243,9 @@ export class AgentBrowser {
     this.source.forget();
     this.openedSeq = session.timeline.seq;
     const from = this.app.watching ? started : Infinity;
-    return this.go(session, { url, op: 'goto' }, `opened ${session.redactor.url(url)}`, from);
+    const r = await this.go(session, { url, op: 'goto' }, `opened ${session.redactor.url(url)}`, from);
+    this.path = r.isError ? undefined : { start: url, steps: [], skipped: 0 };
+    return r;
   }
 
   private async go(session: Session, nav: { url?: string; op: 'goto' | 'back' | 'forward' | 'reload' }, title: string, since: number): Promise<AgentReply> {
@@ -234,6 +313,10 @@ export class AgentBrowser {
     let bad = false;
     for (const [n, step] of i.steps.entries()) {
       const r = await this.step(s, step, i.dialog);
+      if (this.path && !this.replaying && r.record !== undefined) {
+        if (r.record === null || this.path.steps.length >= 40) this.path.skipped++;
+        else this.path.steps.push(r.record);
+      }
       out.push(r.text);
       if (r.stop) {
         bad = !!r.isError;
@@ -245,14 +328,15 @@ export class AgentBrowser {
     return { text: out.join('\n'), isError: bad };
   }
 
-  private async step(s: Session, step: z.infer<(typeof AGENT_SCHEMAS)['act']>['steps'][number], dialog?: 'accept' | 'dismiss'): Promise<{ text: string; stop: boolean; isError?: boolean }> {
+  /** record: the step as it can be repeated (null: it ran but cannot be repeated; absent: it did not run). */
+  private async step(s: Session, step: z.infer<(typeof AGENT_SCHEMAS)['act']>['steps'][number], dialog?: 'accept' | 'dismiss'): Promise<{ text: string; stop: boolean; isError?: boolean; record?: JourneyStep | null }> {
     const since = this.app.watching ? Date.now() : Infinity;
     const title = `${step.do}${step.on ? ` ${step.on}` : ''}${step.value !== undefined ? ` = ${JSON.stringify(clip(s.redactor.text(step.value), 60))}` : ''}`;
     const fail = (text: string) => ({ text: `${title}: NOT DONE. ${text}`, stop: true, isError: true });
     if (step.do === 'back' || step.do === 'forward' || step.do === 'reload') {
       if (step.do === 'reload') this.source.forget();
       const r = await this.go(s, { op: step.do }, title, since);
-      return { text: r.text, stop: !!r.isError || /^PROBLEM/m.test(r.text), isError: r.isError };
+      return { text: r.text, stop: !!r.isError || /^PROBLEM/m.test(r.text), isError: r.isError, record: r.isError ? undefined : { do: step.do } };
     }
     const tab = s.activeTab();
     let before = await outline(s, tab);
@@ -313,7 +397,20 @@ export class AgentBrowser {
     const heading = result.status === 'success' ? title : `${title}: NOT DONE. ${result.error?.message ?? result.status}`;
     const st = await story({ title: heading, session: s, source: this.source, result, role, handler, before, after, mutations: mutations < 0 ? 1 : mutations - before.mutations, pending, server: this.app.since(since) });
     const failed = result.status !== 'success';
-    return { text: st.text, stop: failed || st.findings.some((f) => f.level === 'problem') || pending.length > 0, isError: failed };
+    return { text: st.text, stop: failed || st.findings.some((f) => f.level === 'problem') || pending.length > 0, isError: failed, record: failed ? undefined : this.repeatable(step, input, tab) };
+  }
+
+  /** The step in words that find the same control after a reload, or null when there are none. */
+  private repeatable(step: z.infer<(typeof AGENT_SCHEMAS)['act']>['steps'][number], input: ActInput, tab: TabState): JourneyStep | null {
+    const base = { do: step.do, ...(step.value !== undefined ? { value: step.value } : {}) };
+    const w = step.on?.trim();
+    if (!w) return base;
+    if (/^\d+(?:\.\d+)?\s*,\s*\d+(?:\.\d+)?$/.test(w)) return null;
+    if (!/^\[?(?:f\d+)?e\d+\]?$/.test(w)) return { ...base, on: w };
+    const known = input.target?.ref ? tab.refs.get(input.target.ref) : undefined;
+    if (known?.name) return { ...base, on: `${known.role} "${known.name}"` };
+    // A key pressed on a control with no name (a game's canvas) goes to the page.
+    return step.do === 'press' ? base : null;
   }
 
   /** From words to one control. Never picks between several. */
