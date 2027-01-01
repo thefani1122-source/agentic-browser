@@ -51,6 +51,17 @@ describe('busy page', () => {
     assert.equal(await (b as unknown as { busy(): Promise<boolean> }).busy(), false);
   });
 
+  it('with no setting, a step gets 15 s, not the runtime\'s 5 s', async () => {
+    const plain = new AgentBrowser(m, { dir });
+    try {
+      await plain.call('open', {});
+      const cfg = (plain as unknown as { session: { policy: { config: { action_timeout_ms: number } } } }).session.policy.config;
+      assert.equal(cfg.action_timeout_ms, 15_000);
+    } finally {
+      await plain.close();
+    }
+  });
+
   it('on a page whose thread is busy, a timed-out step says why and what to do', async () => {
     await b.call('act', { steps: [{ do: 'click', on: 'Start scene' }] });
     // A screenshot needs a frame, and a busy thread draws none (what the sandbox build hit).
